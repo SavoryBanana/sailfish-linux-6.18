@@ -97,8 +97,7 @@ static int pingpong_tearcheck_enable(struct drm_encoder *encoder)
 		return ret;
 	}
 
-	/* Disable tearcheck gating so frames transmit immediately upon CTL START */
-	mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_id), 0);
+	mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_id), 1);
 
 	return 0;
 }

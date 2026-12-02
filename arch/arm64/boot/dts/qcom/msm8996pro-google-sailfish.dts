@@ -260,13 +260,9 @@
 		output-low;
 	};
 
-	/*
-	 * Command-mode panel tearing-effect line: route it to the MDP vsync
-	 * input. The exact TE gpio is unconfirmed on Sailfish, so all three
-	 * mdp_vsync-capable pins (10/11/12, unused here) are muxed as inputs.
-	 */
+	/* Command-mode panel tearing-effect line (GPIO 10 -> mdp_vsync) */
 	mdss_te_default: mdss-te-default-state {
-		pins = "gpio10", "gpio11", "gpio12";
+		pins = "gpio10";
 		function = "mdp_vsync";
 		drive-strength = <2>;
 		bias-pull-down;

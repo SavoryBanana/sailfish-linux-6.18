@@ -2003,7 +2003,7 @@ static int32_t handle_execute_commands(const AParcel *in, AParcel *out) {
             pf.fence_fd = p_fence;
             payloads[n_payloads++] = pf;
 
-            /* Emit RELEASE_FENCES for the previous frame's DEVICE layers */
+            /* Emit RELEASE_FENCES for the previous frame's still-live DEVICE layers */
             if (g_disp.n_prev_device_layers > 0 && n_payloads < 16) {
                 payload_t rf;
                 memset(&rf, 0, sizeof(rf));
@@ -2011,13 +2011,23 @@ static int32_t handle_execute_commands(const AParcel *in, AParcel *out) {
                 rf.display = display;
                 rf.fence_fd = -1;
                 for (int32_t i = 0; i < g_disp.n_prev_device_layers; i++) {
-                    rf.rel_layers[rf.n_rel] = g_disp.prev_device_layers[i];
+                    int64_t lid = g_disp.prev_device_layers[i];
+                    bool alive = false;
+                    for (int k = 0; k < MAX_LAYERS; k++) {
+                        if (g_disp.layers[k].used && g_disp.layers[k].id == lid) {
+                            alive = true;
+                            break;
+                        }
+                    }
+                    if (!alive) continue;
+                    rf.rel_layers[rf.n_rel] = lid;
                     rf.rel_fences[rf.n_rel] = (p_fence >= 0)
                         ? fcntl(p_fence, F_DUPFD_CLOEXEC, 0)
                         : drm_create_signaled_fence_locked();
                     rf.n_rel++;
                 }
-                payloads[n_payloads++] = rf;
+                if (rf.n_rel > 0)
+                    payloads[n_payloads++] = rf;
             }
 
             g_disp.n_prev_device_layers = 0;
@@ -2150,6 +2160,12 @@ static int32_t cli_on_transact(AIBinder *binder, uint32_t code,
                 break;
             }
         }
+        int32_t kept = 0;
+        for (int32_t i = 0; i < g_disp.n_prev_device_layers; i++) {
+            if (g_disp.prev_device_layers[i] != lid)
+                g_disp.prev_device_layers[kept++] = g_disp.prev_device_layers[i];
+        }
+        g_disp.n_prev_device_layers = kept;
         pthread_mutex_unlock(&g_disp.lock);
         return write_status_ok(out);
     }
