@@ -265,6 +265,16 @@ static void discover_sysfs_nodes(void) {
     write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1\n");
     write_sysfs_str("/dev/cpuctl/foreground/cpu.uclamp.latency_sensitive", "1\n");
 
+    /* Cap background tasks to little cores and lower uclamp.max so GApps/bg
+     * jobs don't contend with foreground UI on the 2 big Kryo cores. */
+    write_sysfs_str("/dev/cpuctl/background/cpu.uclamp.max", "45\n");
+    write_sysfs_str("/dev/cpuctl/system-background/cpu.uclamp.max", "55\n");
+    write_sysfs_str("/dev/cpuset/background/cpus", "0-1\n");
+    write_sysfs_str("/dev/cpuset/system-background/cpus", "0-1\n");
+    write_sysfs_str("/dev/cpuset/restricted/cpus", "0-1\n");
+    write_sysfs_str("/dev/cpuset/foreground/cpus", "0-3\n");
+    write_sysfs_str("/dev/cpuset/top-app/cpus", "0-3\n");
+
     g_pwr.has_uclamp_topapp = (access("/dev/cpuctl/top-app/cpu.uclamp.min", W_OK) == 0);
 }
 
