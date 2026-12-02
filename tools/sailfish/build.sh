@@ -114,6 +114,21 @@ chmod +x "$SCRIPT_DIR/lights_hal/build.sh"
 cp "$SCRIPT_DIR/lights_hal/lights_hal" "$OUT_DIR/initramfs_root/tools/lights_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/lights_hal"
 
+chmod +x "$SCRIPT_DIR/camera_hal/build.sh"
+"$SCRIPT_DIR/camera_hal/build.sh"
+cp "$SCRIPT_DIR/camera_hal/camera_hal" "$OUT_DIR/initramfs_root/tools/camera_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/camera_hal"
+
+chmod +x "$SCRIPT_DIR/gatekeeper_hal/build.sh"
+"$SCRIPT_DIR/gatekeeper_hal/build.sh"
+cp "$SCRIPT_DIR/gatekeeper_hal/gatekeeper_hal" "$OUT_DIR/initramfs_root/tools/gatekeeper_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/gatekeeper_hal"
+
+chmod +x "$SCRIPT_DIR/nfc_hal/build.sh"
+"$SCRIPT_DIR/nfc_hal/build.sh"
+cp "$SCRIPT_DIR/nfc_hal/nfc_hal" "$OUT_DIR/initramfs_root/tools/nfc_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/nfc_hal"
+
 chmod +x "$SCRIPT_DIR/sensors_hal/build.sh"
 "$SCRIPT_DIR/sensors_hal/build.sh"
 cp "$SCRIPT_DIR/sensors_hal/sensors_hal" "$OUT_DIR/initramfs_root/tools/sensors_hal"

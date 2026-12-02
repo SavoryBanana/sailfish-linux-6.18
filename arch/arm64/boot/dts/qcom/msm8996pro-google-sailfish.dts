@@ -1058,6 +1058,21 @@
 	};
 };
 
+&blsp2_i2c2 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,pn551-nfc";
+		reg = <0x28>;
+		ven-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		fwdl-gpios = <&tlmm 74 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 &q6afedai {
 	dai@22 {
 		reg = <QUATERNARY_MI2S_RX>;

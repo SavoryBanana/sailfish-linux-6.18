@@ -2397,6 +2397,7 @@ static bool write_permissive_ld_config(const char *path, const char *label) {
         { "com_android_resolv", "/apex/com.android.resolv/${LIB}" },
         { "com_android_neuralnetworks", "/apex/com.android.neuralnetworks/${LIB}" },
         { "com_android_bt", "/apex/com.android.bt/${LIB}" },
+        { "com_android_nfcservices", "/apex/com.android.nfcservices/${LIB}" },
         { "com_android_configinfrastructure", "/apex/com.android.configinfrastructure/${LIB}" },
         { "com_android_appsearch", "/apex/com.android.appsearch/${LIB}" },
         { "com_android_uprobestats", "/apex/com.android.uprobestats/${LIB}" },
@@ -2419,7 +2420,7 @@ static bool write_permissive_ld_config(const char *path, const char *label) {
         "/apex/com.android.i18n/${LIB}:/apex/com.android.adbd/${LIB}:/apex/com.android.tethering/${LIB}:"
         "/apex/com.android.os.statsd/${LIB}:/apex/com.android.conscrypt/${LIB}:/apex/com.android.media/${LIB}:"
         "/apex/com.android.media.swcodec/${LIB}:/apex/com.android.resolv/${LIB}:/apex/com.android.neuralnetworks/${LIB}:"
-        "/apex/com.android.bt/${LIB}:/apex/com.android.configinfrastructure/${LIB}:/apex/com.android.appsearch/${LIB}:"
+        "/apex/com.android.bt/${LIB}:/apex/com.android.nfcservices/${LIB}:/apex/com.android.configinfrastructure/${LIB}:/apex/com.android.appsearch/${LIB}:"
         "/apex/com.android.uprobestats/${LIB}:/apex/com.android.uwb/${LIB}:/apex/com.android.virt/${LIB}:"
         "/apex/com.android.permission/${LIB}:/apex/com.android.wifi/${LIB}:/apex/com.android.mediaprovider/${LIB}:"
         "/apex/com.android.adservices/${LIB}:/apex/com.android.sdkext/${LIB}:/apex/com.android.rkpd/${LIB}:"
@@ -2938,19 +2939,36 @@ static bool prepare_android_rootfs(bool for_shell) {
     /* Mount persistent unencrypted /dev/sda35 -> /data when safe, otherwise tmpfs */
     mount_userdata_partition(sys_dev);
 
-    /* Clear volatile software-KeyMint keystore & synthetic-password state before Android
-     * init and keystore2 start so LockSettingsService.unlockUserKeyIfUnsecured(0) never
-     * fails with Error::Km(r#INVALID_KEY_BLOB) on subsequent boots. */
-    rm_rf("/mnt/system_a/data/system_de/0/spblob");
-    unlink("/mnt/system_a/data/system/locksettings.db");
-    unlink("/mnt/system_a/data/system/locksettings.db-wal");
-    unlink("/mnt/system_a/data/system/locksettings.db-shm");
-    rm_rf("/mnt/system_a/data/misc/keystore");
+    /* One-time migration from legacy volatile software-KeyMint (which allowed
+     * RAM-only rollback-resistant keys). Once migrated, libsdm_shim.so forces
+     * PureSoftSecureKeyStorage(0) so software KeyMint blobs persist across
+     * reboots alongside our persistent AIDL Gatekeeper HAL. */
+    if (access("/mnt/system_a/data/misc/keystore/.sailfish_persistent_km_v2", F_OK) != 0) {
+        rm_rf("/mnt/system_a/data/system_de/0/spblob");
+        unlink("/mnt/system_a/data/system/locksettings.db");
+        unlink("/mnt/system_a/data/system/locksettings.db-wal");
+        unlink("/mnt/system_a/data/system/locksettings.db-shm");
+        rm_rf("/mnt/system_a/data/misc/keystore");
+        rm_rf("/mnt/system_a/data/misc/gatekeeper");
+    }
     mkdir("/mnt/system_a/data/misc/keystore", 0700);
     chown("/mnt/system_a/data/misc/keystore", 1017, 1017);
     chmod("/mnt/system_a/data/misc/keystore", 0700);
     set_selinux_label("/mnt/system_a/data/misc/keystore", "u:object_r:keystore_data_file:s0");
-    rm_rf("/mnt/system_a/data/misc/gatekeeper");
+    {
+        int mfd = open("/mnt/system_a/data/misc/keystore/.sailfish_persistent_km_v2",
+                       O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        if (mfd >= 0) {
+            chown("/mnt/system_a/data/misc/keystore/.sailfish_persistent_km_v2", 1017, 1017);
+            set_selinux_label("/mnt/system_a/data/misc/keystore/.sailfish_persistent_km_v2",
+                              "u:object_r:keystore_data_file:s0");
+            close(mfd);
+        }
+    }
+    mkdir("/mnt/system_a/data/misc/gatekeeper", 0700);
+    chown("/mnt/system_a/data/misc/gatekeeper", 1000, 1000);
+    chmod("/mnt/system_a/data/misc/gatekeeper", 0700);
+    set_selinux_label("/mnt/system_a/data/misc/gatekeeper", "u:object_r:gatekeeper_data_file:s0");
 
     /* Preferred: Mesa Freedreno (gallium/msm) real GLES driver.
      * Build a tmpfs copy of /vendor/lib64/egl, overlay the Mesa libs (named *_adreno.so so
@@ -3168,8 +3186,6 @@ static bool prepare_android_rootfs(bool for_shell) {
     if (mount("tmpfs", "/tmp/empty_app_dir", "tmpfs", 0, "mode=0755,uid=0,gid=0") == 0) {
         set_selinux_label("/tmp/empty_app_dir", "u:object_r:system_file:s0");
         const char *empty_app_dirs[] = {
-            "/mnt/system_a/system/app/NfcNci",
-            "/mnt/system_a/system/priv-app/Tag",
             "/mnt/system_a/vendor/app",
             NULL
         };
@@ -3198,7 +3214,7 @@ static bool prepare_android_rootfs(bool for_shell) {
                 while ((de = readdir(pd)) != NULL) {
                     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                         continue;
-                    if (strcasestr(de->d_name, "nfc") || strcasestr(de->d_name, "mifare"))
+                    if (strcasestr(de->d_name, "mifare"))
                         continue;
                     char src_path[512], dst_path[512];
                     snprintf(src_path, sizeof(src_path), "%s/%s", vperm_dir, de->d_name);
@@ -3240,12 +3256,21 @@ static bool prepare_android_rootfs(bool for_shell) {
             chmod(tel_feat_path, 0644);
             set_selinux_label(tel_feat_path, "u:object_r:vendor_configs_file:s0");
 
+            const char *nfc_feat_xml =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<permissions>\n"
+                "    <feature name=\"android.hardware.nfc\" />\n"
+                "    <feature name=\"android.hardware.nfc.hce\" />\n"
+                "    <feature name=\"android.hardware.nfc.hcef\" />\n"
+                "</permissions>\n";
+            const char *nfc_feat_path = "/tmp/vendor_permissions/sailfish_nfc_features.xml";
+            write_file_str(nfc_feat_path, nfc_feat_xml);
+            chmod(nfc_feat_path, 0644);
+            set_selinux_label(nfc_feat_path, "u:object_r:vendor_configs_file:s0");
+
             const char *unavail_xml =
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                 "<permissions>\n"
-                "    <unavailable-feature name=\"android.hardware.nfc\" />\n"
-                "    <unavailable-feature name=\"android.hardware.nfc.hce\" />\n"
-                "    <unavailable-feature name=\"android.hardware.nfc.hcef\" />\n"
                 "    <unavailable-feature name=\"android.hardware.nfc.uicc\" />\n"
                 "    <unavailable-feature name=\"android.hardware.nfc.ese\" />\n"
                 "    <unavailable-feature name=\"com.nxp.mifare\" />\n"
@@ -3539,7 +3564,6 @@ static bool prepare_android_rootfs(bool for_shell) {
         "ensure_dir /data/media/0 media_rw:media_rw 0770\n"
         "ensure_dir /data/media/0/Android media_rw:media_rw 0770\n"
         "ensure_dir /data/media/obb media_rw:media_rw 0770\n"
-        "rm -rf /data/system_de/0/spblob /data/system/locksettings.db* 2>/dev/null || true\n"
         "if [ ! -L /data/user/0 ] && ! grep -q \" /data/user/0 \" /proc/mounts; then\n"
         "    mount -o bind /data/data /data/user/0 2>/dev/null || true\n"
         "fi\n"
@@ -3569,8 +3593,10 @@ static bool prepare_android_rootfs(bool for_shell) {
         "ln -sf /dev/block/loop95 /dev/block/bootdevice/by-name/frp 2>/dev/null || true\n"
         "ln -sf /dev/block/loop95 /dev/block/by-name/frp 2>/dev/null || true\n"
         "# Keep kernel schedutil CPUfreq governor active\n"
-        "if [ -d /apex/com.android.nfcservices/priv-app ]; then\n"
-        "    mount -t tmpfs tmpfs /apex/com.android.nfcservices/priv-app 2>/dev/null || true\n"
+        "if [ -c /dev/pn544 ]; then\n"
+        "    chown nfc:nfc /dev/pn544 2>/dev/null || true\n"
+        "    chmod 0660 /dev/pn544 2>/dev/null || true\n"
+        "    chcon u:object_r:nfc_device:s0 /dev/pn544 2>/dev/null || true\n"
         "fi\n";
     write_file_str("/tmp/sailfish_ensure_user0.sh", ensure_user0_sh);
     chmod("/tmp/sailfish_ensure_user0.sh", 0755);
@@ -3647,6 +3673,24 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    class hal\n"
         "    user root\n"
         "    group system\n"
+        "\n"
+        "service sailfish_camera_aidl /system/bin/android.hardware.camera.provider-service.sailfish\n"
+        "    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system camera\n"
+        "\n"
+        "service sailfish_gatekeeper_aidl /system/bin/android.hardware.gatekeeper-service.sailfish\n"
+        "    interface aidl android.hardware.gatekeeper.IGatekeeper/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system\n"
+        "\n"
+        "service sailfish_nfc_aidl /system/bin/android.hardware.nfc-service.sailfish\n"
+        "    interface aidl android.hardware.nfc.INfc/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group nfc system\n"
         "\n"
         "service sailfish_sensors_aidl /system/bin/android.hardware.sensors-service.sailfish\n"
         "    interface aidl android.hardware.sensors.ISensors/default\n"
@@ -4060,6 +4104,72 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
+    /* Automated: Install AIDL Camera Provider HAL (ICameraProvider/internal/0 for PMI8994 rear torch) */
+    if (access("/tools/camera_hal", F_OK) == 0) {
+        const char *cam_dst = "/mnt/system_a/system/bin/android.hardware.camera.provider-service.sailfish";
+        const char *cam_lbl = "u:object_r:hal_camera_default_exec:s0";
+        umount_all(cam_dst);
+        unlink(cam_dst);
+        if (copy_file("/tools/camera_hal", cam_dst)) {
+            chmod(cam_dst, 0755);
+            set_selinux_label(cam_dst, cam_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.camera.provider-service.sailfish\n");
+        } else if (copy_file("/tools/camera_hal", "/tmp/camera_hal")) {
+            chmod("/tmp/camera_hal", 0755);
+            set_selinux_label("/tmp/camera_hal", cam_lbl);
+            int cfd = open(cam_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (cfd >= 0) close(cfd);
+            if (bind_mount_clean("/tmp/camera_hal", cam_dst) == 0) {
+                set_selinux_label(cam_dst, cam_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.camera.provider-service.sailfish\n");
+            }
+        }
+    }
+
+    /* Automated: Install AIDL Gatekeeper HAL (IGatekeeper/default, persistent software HMAC) */
+    if (access("/tools/gatekeeper_hal", F_OK) == 0) {
+        const char *gk_dst = "/mnt/system_a/system/bin/android.hardware.gatekeeper-service.sailfish";
+        const char *gk_lbl = "u:object_r:hal_gatekeeper_default_exec:s0";
+        umount_all(gk_dst);
+        unlink(gk_dst);
+        if (copy_file("/tools/gatekeeper_hal", gk_dst)) {
+            chmod(gk_dst, 0755);
+            set_selinux_label(gk_dst, gk_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.gatekeeper-service.sailfish\n");
+        } else if (copy_file("/tools/gatekeeper_hal", "/tmp/gatekeeper_hal")) {
+            chmod("/tmp/gatekeeper_hal", 0755);
+            set_selinux_label("/tmp/gatekeeper_hal", gk_lbl);
+            int gfd = open(gk_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (gfd >= 0) close(gfd);
+            if (bind_mount_clean("/tmp/gatekeeper_hal", gk_dst) == 0) {
+                set_selinux_label(gk_dst, gk_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.gatekeeper-service.sailfish\n");
+            }
+        }
+    }
+
+    /* Automated: Install AIDL NFC HAL (INfc/default for NXP PN551 /dev/pn544) */
+    if (access("/tools/nfc_hal", F_OK) == 0) {
+        const char *nfc_dst = "/mnt/system_a/system/bin/android.hardware.nfc-service.sailfish";
+        const char *nfc_lbl = "u:object_r:hal_nfc_default_exec:s0";
+        umount_all(nfc_dst);
+        unlink(nfc_dst);
+        if (copy_file("/tools/nfc_hal", nfc_dst)) {
+            chmod(nfc_dst, 0755);
+            set_selinux_label(nfc_dst, nfc_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.nfc-service.sailfish\n");
+        } else if (copy_file("/tools/nfc_hal", "/tmp/nfc_hal")) {
+            chmod("/tmp/nfc_hal", 0755);
+            set_selinux_label("/tmp/nfc_hal", nfc_lbl);
+            int nfd = open(nfc_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (nfd >= 0) close(nfd);
+            if (bind_mount_clean("/tmp/nfc_hal", nfc_dst) == 0) {
+                set_selinux_label(nfc_dst, nfc_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.nfc-service.sailfish\n");
+            }
+        }
+    }
+
     /* Automated: Install AIDL Sensors HAL stub (ISensors/default, 0 sensors) so
      * SensorService/SystemSensorManager don't block on the absent HIDL nanohub HAL */
     if (access("/tools/sensors_hal", F_OK) == 0) {
@@ -4302,6 +4412,21 @@ static bool prepare_android_rootfs(bool for_shell) {
             "        <name>android.hardware.light</name>\n"
             "        <version>2</version>\n"
             "        <fqname>ILights/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.camera.provider</name>\n"
+            "        <version>3</version>\n"
+            "        <fqname>ICameraProvider/internal/0</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.gatekeeper</name>\n"
+            "        <version>1</version>\n"
+            "        <fqname>IGatekeeper/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.nfc</name>\n"
+            "        <version>1</version>\n"
+            "        <fqname>INfc/default</fqname>\n"
             "    </hal>\n"
             "    <hal format=\"hidl\">\n"
             "        <name>android.hardware.health</name>\n"
@@ -4630,19 +4755,16 @@ static bool prepare_android_rootfs(bool for_shell) {
                           "[+] Automated: Installed /data/libsdm_shim.so\n");
 
         const char *sys_shim = "/mnt/system_a/system/lib64/libsdm_shim.so";
-        struct stat st_shim;
         umount_all(sys_shim);
-        if (lstat(sys_shim, &st_shim) != 0 || st_shim.st_size < 1000) {
-            unlink(sys_shim);
-            if (!copy_file("/tools/libsdm_shim.so", sys_shim)) {
-                int sfd = open(sys_shim, O_WRONLY | O_CREAT | O_EXCL, 0755);
-                if (sfd >= 0) close(sfd);
-                bind_mount_clean("/tools/libsdm_shim.so", sys_shim);
-            }
+        unlink(sys_shim);
+        if (!copy_file("/tools/libsdm_shim.so", sys_shim)) {
+            int sfd = open(sys_shim, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (sfd >= 0) close(sfd);
+            bind_mount_clean("/tools/libsdm_shim.so", sys_shim);
         }
         chmod(sys_shim, 0755);
         set_selinux_label(sys_shim, "u:object_r:system_file:s0");
-        usb_write("[+] Automated: Verified /system/lib64/libsdm_shim.so\n");
+        usb_write("[+] Automated: Installed /system/lib64/libsdm_shim.so\n");
 
         const char *ven_shim = "/mnt/system_a/vendor/lib64/libsdm_shim.so";
         umount_all(ven_shim);
@@ -4791,9 +4913,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true\n"
                     "fi\n"
                     "echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true\n"
-                    "if [ -d /apex/com.android.nfcservices/priv-app ]; then\n"
-                    "    mount -t tmpfs tmpfs /apex/com.android.nfcservices/priv-app 2>/dev/null || true\n"
-                    "fi\n"
                     "if [ -f /data/libadreno_utils.so ]; then\n"
                     "    mount -o bind /data/libadreno_utils.so /vendor/lib64/libadreno_utils.so 2>/dev/null || true\n"
                     "fi\n"
@@ -4812,7 +4931,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    hwc_restarted=0\n"
                     "    bootanim_stopped=0\n"
                     "    qservice_up=0\n"
-                    "    nfc_hidden=0\n"
                     "    fbcon_unbound=0\n"
                     "    if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
                     "        /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
@@ -4826,11 +4944,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "        fi\n"
                     "        if ! pgrep -f android.hardware.sensors-service.sailfish >/dev/null 2>&1; then\n"
                     "            /system/bin/android.hardware.sensors-service.sailfish >/dev/null 2>&1 &\n"
-                    "        fi\n"
-                    "        if [ \"$nfc_hidden\" = \"0\" ] && [ -d /apex/com.android.nfcservices/priv-app ]; then\n"
-                    "            if mount -t tmpfs tmpfs /apex/com.android.nfcservices/priv-app 2>/dev/null; then\n"
-                    "                nfc_hidden=1\n"
-                    "            fi\n"
                     "        fi\n"
                     "        boot_done=\"$(getprop sys.boot_completed)\"\n"
                     "        if [ \"$boot_done\" != \"1\" ]; then\n"
@@ -4850,10 +4963,13 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "                /system/bin/cmd settings put global transition_animation_scale 1.0 2>/dev/null || true\n"
                     "                /system/bin/cmd settings put global animator_duration_scale 1.0 2>/dev/null || true\n"
                     "                /system/bin/cmd lock_settings set-disabled false 2>/dev/null || /system/bin/locksettings set-disabled false 2>/dev/null || true\n"
-                    "                /system/bin/cmd package disable-user --user 0 com.android.nfc 2>/dev/null || true\n"
                     "                /system/bin/cmd settings put global adb_enabled 0 2>/dev/null || true\n"
                     "                touch /data/.sailfish_provisioned 2>/dev/null || true\n"
                     "            fi\n"
+                    "        fi\n"
+                    "        if [ \"$boot_done\" = \"1\" ] && [ ! -f /data/.sailfish_nfc_enabled_v1 ]; then\n"
+                    "            /system/bin/cmd package enable com.android.nfc 2>/dev/null || true\n"
+                    "            touch /data/.sailfish_nfc_enabled_v1 2>/dev/null || true\n"
                     "        fi\n"
                     "        if [ \"$boot_done\" = \"1\" ] && [ ! -f /data/.sailfish_adb_off_v1 ]; then\n"
                     "            if [ \"$(getprop sys.sailfish.adb)\" != \"1\" ]; then\n"

@@ -686,5 +686,12 @@ source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
+config SAILFISH_PN551_NFC
+	tristate "NXP PN551 I2C NCI char driver for Google Pixel (sailfish)"
+	depends on I2C && GPIOLIB
+	help
+	  Minimal I2C NCI character driver exposing /dev/pn544 for the NXP
+	  PN551 NFC controller on Google Pixel (sailfish).
+
 source "drivers/misc/rp1/Kconfig"
 endmenu

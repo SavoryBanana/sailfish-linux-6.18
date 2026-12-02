@@ -115,11 +115,40 @@ typedef struct {
     void *cntrl;
 } km_sp_t;
 
+__attribute__((weak)) void *dlsym(void *handle, const char *symbol);
 __attribute__((weak)) void *AStatus_newOk(void);
 __attribute__((weak)) void *AStatus_fromServiceSpecificError(int errorCode);
 __attribute__((weak)) void _ZN4aidl7android8hardware8security7keymint19CreateKeyMintDeviceENS3_13SecurityLevelE(void);
 __attribute__((weak)) void _ZNSt3__119__shared_weak_count12__add_sharedEv(void *cntrl);
 __attribute__((weak)) void _ZNSt3__119__shared_weak_count16__release_sharedEv(void *cntrl);
+
+/*
+ * PureSoftKeymasterContext instantiates PureSoftSecureKeyStorage(max_size) in RAM.
+ * If LockSettingsService requests TAG_ROLLBACK_RESISTANCE on a synthetic-password key,
+ * PureSoftSecureKeyStorage stores its keyid in memory and rejects the key with
+ * KM_ERROR_INVALID_KEY_BLOB after every reboot. Interposing the constructor to pass
+ * max_size = 0 keeps the genuine CFI-valid vtable while making HasSlot() return false,
+ * so KeyMint returns ROLLBACK_RESISTANCE_UNAVAILABLE and Android falls back to normal
+ * deterministic software-KeyMint blobs that persist across reboots.
+ */
+__attribute__((visibility("default")))
+void _ZN9keymaster24PureSoftSecureKeyStorageC1Ej(void *self, uint32_t max_size) {
+    (void)max_size;
+    if (dlsym) {
+        void (*real_ctor)(void *, uint32_t) =
+            (void (*)(void *, uint32_t))dlsym((void *)-1 /* RTLD_NEXT */,
+                                              "_ZN9keymaster24PureSoftSecureKeyStorageC1Ej");
+        if (real_ctor) {
+            real_ctor(self, 0);
+            klog("[+] libsdm_shim: PureSoftSecureKeyStorage(0) active (persistent software KeyMint)\n", 82);
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+void _ZN9keymaster24PureSoftSecureKeyStorageC2Ej(void *self, uint32_t max_size) {
+    _ZN9keymaster24PureSoftSecureKeyStorageC1Ej(self, max_size);
+}
 
 static volatile int g_km_lock = 0;
 static km_sp_t g_km_tee = {0, 0};
