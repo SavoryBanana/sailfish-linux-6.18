@@ -125,6 +125,7 @@
 
 #define IPA_V2_MODEM_RX_COUNT			32
 #define IPA_V2_LAN_RX_COUNT			16
+#define IPA_V2_MAX_TX_INFLIGHT			16
 #define IPA_V2_RX_BUF_SIZE			8192
 #define IPA_V2_MTU				2000
 
@@ -204,6 +205,7 @@ struct ipa_v2_dev {
 	struct ipa_v2_rx_buf modem_rx_pool[IPA_V2_MODEM_RX_COUNT];
 	bool rx_active;
 	bool modem_rx_posted;
+	atomic_t tx_inflight;
 
 	struct qmi_handle qmi_server;
 	struct qmi_handle qmi_client;
@@ -398,10 +400,17 @@ static int ipa_v2_rx_post_with_cb(struct ipa_v2_rx_buf *rxb)
 static void ipa_v2_tx_complete(void *arg)
 {
 	struct ipa_v2_tx_ctx *ctx = arg;
+	struct ipa_v2_dev *ipa = ctx->ipa;
+	int inflight;
 
-	dma_unmap_single(ctx->ipa->dev, ctx->dma, ctx->skb->len, DMA_TO_DEVICE);
+	dma_unmap_single(ipa->dev, ctx->dma, ctx->skb->len, DMA_TO_DEVICE);
 	dev_consume_skb_any(ctx->skb);
 	kfree(ctx);
+
+	inflight = atomic_dec_return(&ipa->tx_inflight);
+	if (ipa->netdev && netif_queue_stopped(ipa->netdev) &&
+	    inflight < IPA_V2_MAX_TX_INFLIGHT / 2)
+		netif_wake_queue(ipa->netdev);
 }
 
 static int ipa_v2_net_open(struct net_device *netdev)
@@ -444,9 +453,15 @@ static netdev_tx_t ipa_v2_net_xmit(struct sk_buff *skb,
 	struct ipa_v2_tx_ctx *ctx;
 	dma_cookie_t cookie;
 	u32 skb_len = skb->len;
+	int inflight;
 
 	if (!skb_len || skb->protocol != htons(ETH_P_MAP))
 		goto drop;
+
+	if (atomic_read(&ipa->tx_inflight) >= IPA_V2_MAX_TX_INFLIGHT) {
+		netif_stop_queue(netdev);
+		goto drop;
+	}
 
 	if (skb_linearize(skb))
 		goto drop;
@@ -480,6 +495,10 @@ static netdev_tx_t ipa_v2_net_xmit(struct sk_buff *skb,
 		kfree(ctx);
 		return NETDEV_TX_BUSY;
 	}
+
+	inflight = atomic_inc_return(&ipa->tx_inflight);
+	if (inflight >= IPA_V2_MAX_TX_INFLIGHT)
+		netif_stop_queue(netdev);
 
 	dma_async_issue_pending(ipa->ch_modem_tx);
 	netdev->stats.tx_packets++;
@@ -847,6 +866,8 @@ static void ipa_v2_program_endpoints(struct ipa_v2_dev *ipa)
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_HDR_MD_MASK(IPA_V2_EP_AP_LAN_RX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_AGGR(IPA_V2_EP_AP_LAN_RX),
 		     1U | (0U << 2) | (2U << 5) | (1U << 10));
+	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_HOL_BLOCK_TIMER(IPA_V2_EP_AP_LAN_RX), 0);
+	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_HOL_BLOCK_EN(IPA_V2_EP_AP_LAN_RX), 1);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_STATUS(IPA_V2_EP_AP_LAN_RX), BIT(0));
 
 	/* Pipe 3: AP_CMD_TX (immediate commands -> pipe 2) */
@@ -857,7 +878,7 @@ static void ipa_v2_program_endpoints(struct ipa_v2_dev *ipa)
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_DEAGGR(IPA_V2_EP_AP_CMD_TX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_STATUS(IPA_V2_EP_AP_CMD_TX), 0);
 
-	/* Pipe 4: AP_MODEM_TX (QMAP 4B header, no csum offload, status -> pipe 2) */
+	/* Pipe 4: AP_MODEM_TX (QMAP 4B header, no csum offload, no status) */
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_CTRL(IPA_V2_EP_AP_MODEM_TX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_CFG(IPA_V2_EP_AP_MODEM_TX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_NAT(IPA_V2_EP_AP_MODEM_TX), 0);
@@ -868,8 +889,7 @@ static void ipa_v2_program_endpoints(struct ipa_v2_dev *ipa)
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_MODE(IPA_V2_EP_AP_MODEM_TX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_AGGR(IPA_V2_EP_AP_MODEM_TX), 0);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_DEAGGR(IPA_V2_EP_AP_MODEM_TX), 0);
-	ipa_v2_write(ipa, IPA_V2_REG_ENDP_STATUS(IPA_V2_EP_AP_MODEM_TX),
-		     BIT(0) | (IPA_V2_EP_AP_LAN_RX << 1));
+	ipa_v2_write(ipa, IPA_V2_REG_ENDP_STATUS(IPA_V2_EP_AP_MODEM_TX), 0);
 
 	/* Pipe 5: AP_MODEM_RX (QMAP 4B header + QMAP aggr, no csum offload) */
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_CTRL(IPA_V2_EP_AP_MODEM_RX), 0);
@@ -882,6 +902,8 @@ static void ipa_v2_program_endpoints(struct ipa_v2_dev *ipa)
 		     (__force u32)cpu_to_be32(0x000000ffU));
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_AGGR(IPA_V2_EP_AP_MODEM_RX),
 		     1U | (3U << 2) | (4U << 5) | (1U << 10) | BIT(21));
+	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_HOL_BLOCK_TIMER(IPA_V2_EP_AP_MODEM_RX), 0);
+	ipa_v2_write(ipa, IPA_V2_REG_ENDP_INIT_HOL_BLOCK_EN(IPA_V2_EP_AP_MODEM_RX), 1);
 	ipa_v2_write(ipa, IPA_V2_REG_ENDP_STATUS(IPA_V2_EP_AP_MODEM_RX), 0);
 
 	/* Default route -> AP_LAN_RX (pipe 2) */
