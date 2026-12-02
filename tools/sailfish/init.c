@@ -26,6 +26,7 @@
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <sched.h>
+#include <elf.h>
 #include <linux/fscrypt.h>
 
 static int g_ttygs_fd = -1;
@@ -2035,17 +2036,106 @@ static void overlay_usb_configfs_rc(void) {
     }
 }
 
-struct bin_patch {
-    off_t offset;
-    const void *bytes;
-    size_t len;
-};
+/* Resolve an exported ELF64 AArch64 function symbol to its file offset,
+ * transparently following 8-byte CFI jump-table thunks (bti c; b rel26). */
+static bool elf64_find_func_file_offset(int fd, const char *sym_name, off_t *out_off) {
+    Elf64_Ehdr eh;
+    if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) return false;
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_machine != EM_AARCH64 ||
+        eh.e_shoff == 0 || eh.e_shnum == 0 || eh.e_shnum > 256 ||
+        eh.e_phoff == 0 || eh.e_phnum == 0 || eh.e_phnum > 64) {
+        return false;
+    }
 
-/* Copy a shared library to /tmp, apply binary patches, and bind-mount over the original. */
-static void patch_and_bind_lib(const char *src, const char *tmp_path,
-                               const char *label,
-                               const struct bin_patch *patches, size_t count,
-                               const char *usb_msg) {
+    Elf64_Shdr *shdrs = malloc((size_t)eh.e_shnum * sizeof(Elf64_Shdr));
+    if (!shdrs) return false;
+    if (pread(fd, shdrs, (size_t)eh.e_shnum * sizeof(Elf64_Shdr), (off_t)eh.e_shoff) !=
+        (ssize_t)((size_t)eh.e_shnum * sizeof(Elf64_Shdr))) {
+        free(shdrs);
+        return false;
+    }
+
+    Elf64_Addr sym_vaddr = 0;
+    for (uint16_t i = 0; i < eh.e_shnum; i++) {
+        if (shdrs[i].sh_type != SHT_DYNSYM || shdrs[i].sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        uint32_t str_idx = shdrs[i].sh_link;
+        if (str_idx >= eh.e_shnum || shdrs[str_idx].sh_size == 0 || shdrs[str_idx].sh_size > (8U << 20))
+            continue;
+        char *strtab = malloc((size_t)shdrs[str_idx].sh_size + 1);
+        Elf64_Sym *syms = malloc((size_t)shdrs[i].sh_size);
+        if (!strtab || !syms) {
+            free(strtab);
+            free(syms);
+            continue;
+        }
+        if (pread(fd, strtab, (size_t)shdrs[str_idx].sh_size, (off_t)shdrs[str_idx].sh_offset) ==
+                (ssize_t)shdrs[str_idx].sh_size &&
+            pread(fd, syms, (size_t)shdrs[i].sh_size, (off_t)shdrs[i].sh_offset) ==
+                (ssize_t)shdrs[i].sh_size) {
+            strtab[shdrs[str_idx].sh_size] = '\0';
+            size_t nsyms = (size_t)(shdrs[i].sh_size / sizeof(Elf64_Sym));
+            for (size_t s = 0; s < nsyms; s++) {
+                if (syms[s].st_value == 0 || syms[s].st_name >= shdrs[str_idx].sh_size)
+                    continue;
+                if (strcmp(strtab + syms[s].st_name, sym_name) == 0) {
+                    sym_vaddr = syms[s].st_value;
+                    break;
+                }
+            }
+        }
+        free(strtab);
+        free(syms);
+        if (sym_vaddr != 0) break;
+    }
+    free(shdrs);
+    if (sym_vaddr == 0) return false;
+
+    Elf64_Phdr phdrs[64];
+    size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (pread(fd, phdrs, ph_bytes, (off_t)eh.e_phoff) != (ssize_t)ph_bytes)
+        return false;
+
+    off_t foff = -1;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_LOAD &&
+            sym_vaddr >= phdrs[i].p_vaddr &&
+            sym_vaddr < phdrs[i].p_vaddr + phdrs[i].p_filesz) {
+            foff = (off_t)((sym_vaddr - phdrs[i].p_vaddr) + phdrs[i].p_offset);
+            break;
+        }
+    }
+    if (foff < 0) return false;
+
+    /* Follow AArch64 CFI jump-table thunk (bti c; b rel26) or direct branch thunk (b rel26) */
+    uint32_t insn[2] = { 0, 0 };
+    if (pread(fd, insn, sizeof(insn), foff) == (ssize_t)sizeof(insn)) {
+        if (insn[0] == 0xd503245fU && (insn[1] & 0xfc000000U) == 0x14000000U) {
+            int32_t imm26 = (int32_t)(insn[1] << 6) >> 6;
+            foff += 4 + (off_t)imm26 * 4;
+        } else if ((insn[0] & 0xfc000000U) == 0x14000000U) {
+            int32_t imm26 = (int32_t)(insn[0] << 6) >> 6;
+            foff += (off_t)imm26 * 4;
+        }
+    }
+    if (foff < 0) return false;
+
+    *out_off = foff;
+    return true;
+}
+
+/* Dynamically patch an exported AArch64 function to return 0 (bti c; mov w0, #0; ret)
+ * and bind-mount the patched copy over the original library. */
+static void patch_lib_return_zero_by_sym(const char *src, const char *tmp_path,
+                                         const char *label, const char *sym_name,
+                                         const char *usb_msg) {
+    static const unsigned char ret_zero[12] = {
+        0x5f, 0x24, 0x03, 0xd5, /* bti c */
+        0x00, 0x00, 0x80, 0x52, /* mov w0, #0 */
+        0xc0, 0x03, 0x5f, 0xd6  /* ret */
+    };
     umount_all(src);
     if (access(src, F_OK) != 0) return;
 
@@ -2055,12 +2145,56 @@ static void patch_and_bind_lib(const char *src, const char *tmp_path,
     int fd = open(tmp_path, O_RDWR);
     if (fd < 0) return;
 
-    bool ok = true;
-    for (size_t i = 0; i < count; i++) {
-        if (pwrite(fd, patches[i].bytes, patches[i].len, patches[i].offset) !=
-            (ssize_t)patches[i].len) {
-            ok = false;
-            break;
+    off_t foff = 0;
+    bool ok = elf64_find_func_file_offset(fd, sym_name, &foff) &&
+              pwrite(fd, ret_zero, sizeof(ret_zero), foff) == (ssize_t)sizeof(ret_zero);
+    close(fd);
+    if (!ok) {
+        unlink(tmp_path);
+        return;
+    }
+
+    chmod(tmp_path, 0644);
+    set_selinux_label(tmp_path, label);
+    if (mount(tmp_path, src, NULL, MS_BIND, NULL) == 0 && usb_msg) {
+        usb_write(usb_msg);
+    }
+}
+
+/* Dynamically patch libhidlbase getRawServiceInternal(..., bool retry, bool getStub)
+ * by locating its prologue copy of w2 (retry) into a callee-saved register w19..w28
+ * and rewriting `mov wN, w2` to `mov wN, wzr` so absent HIDL HALs never hang. */
+static void patch_hidlbase_no_retry_by_sym(const char *src, const char *tmp_path,
+                                           const char *label, const char *sym_name,
+                                           const char *usb_msg) {
+    umount_all(src);
+    if (access(src, F_OK) != 0) return;
+
+    mkdir("/tmp", 0755);
+    if (!copy_file(src, tmp_path)) return;
+
+    int fd = open(tmp_path, O_RDWR);
+    if (fd < 0) return;
+
+    off_t foff = 0;
+    bool ok = false;
+    if (elf64_find_func_file_offset(fd, sym_name, &foff)) {
+        uint32_t insns[48];
+        if (pread(fd, insns, sizeof(insns), foff) == (ssize_t)sizeof(insns)) {
+            for (size_t i = 0; i < 48; i++) {
+                /* AArch64 `mov wN, w2` == `orr wN, wzr, w2` == 0x2a0203e0 | N */
+                if ((insns[i] & 0xffffffe0U) == 0x2a0203e0U) {
+                    uint32_t rd = insns[i] & 0x1fU;
+                    if (rd >= 19 && rd <= 28) {
+                        uint32_t patched = 0x2a1f03e0U | rd; /* mov wN, wzr */
+                        if (pwrite(fd, &patched, sizeof(patched), foff + (off_t)(i * 4)) ==
+                            (ssize_t)sizeof(patched)) {
+                            ok = true;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
     close(fd);
@@ -4524,48 +4658,30 @@ static bool prepare_android_rootfs(bool for_shell) {
     /* Stock Android 17 /system/lib64/libui.so runs unmodified with Gralloc 5 (IAllocator V2 + IMapper5). */
     umount_all("/mnt/system_a/system/lib64/libui.so");
 
-    /* Automated: Skip synchronous binderDied() in registerSoundTriggerCaptureStateListener
-     * (0x5f2e0 -> 0x5f4d8) so ExternalCaptureStateTracker does not spin-loop when SoundTrigger
-     * is absent, while keeping all AudioSystem/audioserver binder paths stock for AIDL Audio HAL. */
-    static const unsigned char audiobase_skip_capture_die[4] = {
-        0x7e, 0x00, 0x00, 0x14  /* b 0x5f4d8 (return 0 without binderDied) */
-    };
-    const struct bin_patch audiobase_patches[] = {
-        { 0x5f2e0, audiobase_skip_capture_die, sizeof(audiobase_skip_capture_die) },
-    };
-    patch_and_bind_lib(
+    /* Automated (ROM-agnostic): Make registerSoundTriggerCaptureStateListener return OK (0)
+     * via dynamic ELF64 symbol lookup so ExternalCaptureStateTracker never spin-loops when
+     * SoundTrigger is absent across any Android 17 release or custom ROM GSI. */
+    patch_lib_return_zero_by_sym(
         "/mnt/system_a/system/lib64/libaudiobase.so", "/tmp/libaudiobase.so",
         "u:object_r:system_lib_file:s0",
-        audiobase_patches, sizeof(audiobase_patches) / sizeof(audiobase_patches[0]),
-        "[+] Automated: Patched & bind-mounted /system/lib64/libaudiobase.so\n");
+        "_ZN7android11AudioSystem40registerSoundTriggerCaptureStateListenerERKNS_2spINS0_20CaptureStateListenerEEE",
+        "[+] Automated: Dynamically patched & bind-mounted /system/lib64/libaudiobase.so\n");
 
-    /* Automated: Force retry=false in libhidlbase getRawServiceInternal so absent HALs
-     * never hang gatekeeperd or SoundTriggerMiddlewareService forever. */
-    static const unsigned char hidlbase_no_retry[4] = { 0xf9, 0x03, 0x1f, 0x2a }; /* mov w25, wzr */
-    const struct bin_patch hidlbase_patches[] = {
-        { 0x48b14, hidlbase_no_retry, sizeof(hidlbase_no_retry) },
-    };
-    patch_and_bind_lib(
+    /* Automated (ROM-agnostic): Force retry=false in libhidlbase getRawServiceInternal
+     * via dynamic ELF64 symbol + prologue scan so absent HIDL HALs never hang. */
+    patch_hidlbase_no_retry_by_sym(
         "/mnt/system_a/system/lib64/libhidlbase.so", "/tmp/libhidlbase.so",
         "u:object_r:system_lib_file:s0",
-        hidlbase_patches, sizeof(hidlbase_patches) / sizeof(hidlbase_patches[0]),
-        "[+] Automated: Patched & bind-mounted /system/lib64/libhidlbase.so\n");
+        "_ZN7android8hardware7details21getRawServiceInternalERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEESA_bb",
+        "[+] Automated: Dynamically patched & bind-mounted /system/lib64/libhidlbase.so\n");
 
-    /* Automated: Make libselinux selinux_check_access() return 0 so keystore2 does not fail
-     * with EINVAL when Android 10 precompiled_sepolicy lacks keystore2_key/locksettings_key. */
-    static const unsigned char selinux_allow_all[12] = {
-        0x5f, 0x24, 0x03, 0xd5, /* bti c */
-        0x00, 0x00, 0x80, 0x52, /* mov w0, #0 */
-        0xc0, 0x03, 0x5f, 0xd6  /* ret */
-    };
-    const struct bin_patch selinux_patches[] = {
-        { 0x35e28, selinux_allow_all, sizeof(selinux_allow_all) },
-    };
-    patch_and_bind_lib(
+    /* Automated (ROM-agnostic): Make libselinux selinux_check_access() return 0 via dynamic
+     * ELF64 symbol lookup so keystore2 never fails with EINVAL on Android 10 vendor sepolicy. */
+    patch_lib_return_zero_by_sym(
         "/mnt/system_a/system/lib64/libselinux.so", "/tmp/libselinux.so",
         "u:object_r:system_lib_file:s0",
-        selinux_patches, sizeof(selinux_patches) / sizeof(selinux_patches[0]),
-        "[+] Automated: Patched & bind-mounted /system/lib64/libselinux.so\n");
+        "selinux_check_access",
+        "[+] Automated: Dynamically patched & bind-mounted /system/lib64/libselinux.so\n");
     install_data_file("/tools/libEGL_adreno_shim.so", "/mnt/system_a/data/libEGL_adreno_shim.so",
                       0755, "u:object_r:system_file:s0",
                       "[+] Automated: Installed /data/libEGL_adreno_shim.so\n");
