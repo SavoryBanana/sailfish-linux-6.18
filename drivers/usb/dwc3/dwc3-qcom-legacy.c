@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
+#include <linux/usb/gadget.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/usb/hcd.h>
@@ -135,10 +136,14 @@ static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
 {
 	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, vbus_nb);
+	struct dwc3 *dwc = qcom->dwc3 ? platform_get_drvdata(qcom->dwc3) : NULL;
 
 	/* enable vbus override for device mode */
 	dwc3_qcom_vbus_override_enable(qcom, event);
-	qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
+	if (dwc && dwc->gadget)
+		usb_udc_vbus_handler(dwc->gadget, !!event);
+	if (qcom->mode != USB_DR_MODE_PERIPHERAL)
+		qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
 
 	return NOTIFY_DONE;
 }
@@ -180,6 +185,13 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 	if (ret < 0) {
 		dev_err(dev, "VBUS notifier register failed\n");
 		return ret;
+	}
+
+	if (qcom->mode == USB_DR_MODE_PERIPHERAL) {
+		dwc3_qcom_vbus_notifier(&qcom->vbus_nb,
+					extcon_get_state(qcom->edev, EXTCON_USB) > 0,
+					qcom->edev);
+		return 0;
 	}
 
 	if (qcom->host_edev)

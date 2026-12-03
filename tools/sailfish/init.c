@@ -2073,7 +2073,6 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    setprop sys.use_memfd true\n"
         "    setprop debug.gralloc.gfx_ubwc_disable 1\n"
         "    setprop debug.gralloc.enable_fb_ubwc 0\n"
-        "    export FD_MESA_DEBUG noubwc\n"
         "    setprop service.sf.prime_shader_cache 0\n"
         "    setprop ro.surface_flinger.supports_background_blur 1\n"
         "    setprop persist.sys.sf.disable_blurs 0\n"
@@ -2312,6 +2311,12 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    class hal\n"
         "    user root\n"
         "    group system input\n"
+        "\n"
+        "service sailfish_usb_aidl /system/bin/android.hardware.usb-service.sailfish\n"
+        "    interface aidl android.hardware.usb.IUsb/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system\n"
         "\n"
         "service sailfish_lights_aidl /system/bin/android.hardware.light-service.sailfish\n"
         "    interface aidl android.hardware.light.ILights/default\n"
@@ -2733,6 +2738,28 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
+    /* Automated: Install AIDL USB Port HAL (IUsb/default over PMI8994 VBUS) */
+    if (access("/tools/usb_hal", F_OK) == 0) {
+        const char *usb_dst = "/mnt/system_a/system/bin/android.hardware.usb-service.sailfish";
+        const char *usb_lbl = "u:object_r:hal_usb_default_exec:s0";
+        umount_all(usb_dst);
+        unlink(usb_dst);
+        if (copy_file("/tools/usb_hal", usb_dst)) {
+            chmod(usb_dst, 0755);
+            set_selinux_label(usb_dst, usb_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.usb-service.sailfish\n");
+        } else if (copy_file("/tools/usb_hal", "/tmp/usb_hal")) {
+            chmod("/tmp/usb_hal", 0755);
+            set_selinux_label("/tmp/usb_hal", usb_lbl);
+            int ufd = open(usb_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (ufd >= 0) close(ufd);
+            if (bind_mount_clean("/tmp/usb_hal", usb_dst) == 0) {
+                set_selinux_label(usb_dst, usb_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.usb-service.sailfish\n");
+            }
+        }
+    }
+
     /* Automated: Install AIDL Lights HAL (ILights/default over PMI8994 LPG RGB LED) */
     if (access("/tools/lights_hal", F_OK) == 0) {
         const char *lgt_dst = "/mnt/system_a/system/bin/android.hardware.light-service.sailfish";
@@ -3080,6 +3107,11 @@ static bool prepare_android_rootfs(bool for_shell) {
             "        <name>android.hardware.vibrator</name>\n"
             "        <version>2</version>\n"
             "        <fqname>IVibrator/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.usb</name>\n"
+            "        <version>1</version>\n"
+            "        <fqname>IUsb/default</fqname>\n"
             "    </hal>\n"
             "    <hal format=\"aidl\">\n"
             "        <name>android.hardware.light</name>\n"
@@ -3580,7 +3612,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "chmod 666 /dev/dri/* 2>/dev/null\n"
                     "touch /sys/devices/virtual/graphics/fb0/vsync_event 2>/dev/null\n"
                     "chmod 666 /sys/devices/virtual/graphics/fb0/vsync_event 2>/dev/null\n"
-                    "echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true\n"
                     "echo 96 > /sys/class/backlight/994000.dsi.0/brightness 2>/dev/null || true\n"
                     "if [ -b /dev/block/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then\n"
                     "    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true\n"
@@ -3609,7 +3640,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    hwc_restarted=0\n"
                     "    bootanim_stopped=0\n"
                     "    qservice_up=0\n"
-                    "    fbcon_unbound=0\n"
                     "    if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
                     "        /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
                     "    fi\n"
@@ -3651,16 +3681,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "            /system/bin/cmd settings delete global animator_duration_scale 2>/dev/null || true\n"
                     "            touch /data/.sailfish_settings_clean_v1 2>/dev/null || true\n"
                     "        fi\n"
-                    "        sf_pid=\"$(pidof surfaceflinger.real 2>/dev/null || pidof surfaceflinger 2>/dev/null || pgrep -f '/system/bin/surfaceflinger' 2>/dev/null | head -n 1)\"\n"
-                    "        if [ -n \"$sf_pid\" ] && [ \"$fbcon_unbound\" = \"0\" ]; then\n"
-                    "            echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true\n"
-                    "            for v in /sys/class/vtconsole/vtcon*; do\n"
-                    "                if [ -f \"$v/name\" ] && grep -qi \"frame buffer\" \"$v/name\" 2>/dev/null; then\n"
-                    "                    echo 0 > \"$v/bind\" 2>/dev/null || true\n"
-                    "                fi\n"
-                    "            done\n"
-                    "            fbcon_unbound=1\n"
-                    "        fi\n"
                     "        if [ \"$boot_done\" = \"1\" ]; then\n"
                     "            if [ -n \"$(pidof bootanimation.real 2>/dev/null || pidof bootanimation 2>/dev/null || pgrep -f '/system/bin/bootanimation' 2>/dev/null)\" ]; then\n"
                     "                setprop service.bootanim.exit 1 2>/dev/null || true\n"
@@ -3669,16 +3689,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "            fi\n"
                     "        fi\n"
                     "        if [ \"$boot_done\" = \"1\" ] && [ \"$bootanim_stopped\" = \"0\" ]; then\n"
-                    "            echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true\n"
-                    "            echo 0-1 > /dev/cpuset/background/cpus 2>/dev/null || true\n"
-                    "            echo 0-1 > /dev/cpuset/system-background/cpus 2>/dev/null || true\n"
-                    "            echo 0-1 > /dev/cpuset/restricted/cpus 2>/dev/null || true\n"
-                    "            echo 0-3 > /dev/cpuset/foreground/cpus 2>/dev/null || true\n"
-                    "            echo 0-3 > /dev/cpuset/top-app/cpus 2>/dev/null || true\n"
-                    "            echo 45 > /dev/cpuctl/background/cpu.uclamp.max 2>/dev/null || true\n"
-                    "            echo 55 > /dev/cpuctl/system-background/cpu.uclamp.max 2>/dev/null || true\n"
-                    "            echo 1 > /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null || true\n"
-                    "            echo 1 > /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null || true\n"
                     "            echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true\n"
                     "            echo 0 > /sys/class/backlight/994000.dsi.0/bl_power 2>/dev/null || true\n"
                     "            echo 96 > /sys/class/backlight/994000.dsi.0/brightness 2>/dev/null || true\n"
@@ -4307,7 +4317,6 @@ static void boot_android_init(const char *stage) {
                 "ANDROID_ART_ROOT=/apex/com.android.art",
                 "ANDROID_I18N_ROOT=/apex/com.android.i18n",
                 "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
-                "FD_MESA_DEBUG=noubwc",
                 "TERM=linux",
                 NULL
             };

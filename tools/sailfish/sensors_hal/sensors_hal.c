@@ -737,6 +737,43 @@ static bool any_sensor_enabled(void) {
     return false;
 }
 
+static bool any_continuous_enabled(void) {
+    for (size_t i = 0; i < NUM_SENSORS; i++)
+        if (g_sensors[i].enabled && !(g_sensors[i].flags & 2))
+            return true;
+    return false;
+}
+
+static void nanohub_recover_locked(bool hard_reset) {
+    uint32_t rreason = 0;
+    uint8_t buf[256];
+
+    if (hard_reset) {
+        kmsg_log("<4>sailfish_sensors_hal: Nanohub unresponsive — pulsing nRESET\n");
+        set_gpio_val(g_nreset_fd, 0);
+        usleep(10000);
+        set_gpio_val(g_nreset_fd, 1);
+        pthread_mutex_unlock(&g_spi_lock);
+        usleep(1200000);
+        pthread_mutex_lock(&g_spi_lock);
+
+        for (int i = 0; i < 120; i++) {
+            uint64_t now = boottime_ns();
+            int n = nanohub_xfer_locked(CMD_COMMS_READ_EVENT, (const uint8_t *)&now, 8,
+                                        &rreason, buf, sizeof(buf));
+            if (rreason != CMD_COMMS_READ_EVENT || n <= 0)
+                break;
+        }
+    } else {
+        kmsg_log("<4>sailfish_sensors_hal: continuous sensor stalled — re-enabling sensors\n");
+    }
+
+    for (size_t i = 0; i < NUM_SENSORS; i++) {
+        if (g_sensors[i].enabled)
+            nanohub_send_config_locked(&g_sensors[i], CONFIG_CMD_ENABLE);
+    }
+}
+
 static void *nanohub_worker_fn(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_spi_lock);
@@ -806,21 +843,56 @@ static void *nanohub_worker_fn(void *arg) {
     }
     pthread_mutex_unlock(&g_spi_lock);
 
+    int spi_fail_streak = 0;
+    int empty_cont_streak = 0;
+    bool soft_retried = false;
+
     for (;;) {
         if (!g_nh_ready || !any_sensor_enabled()) {
+            spi_fail_streak = 0;
+            empty_cont_streak = 0;
+            soft_retried = false;
             usleep(50000);
             continue;
         }
         pthread_mutex_lock(&g_spi_lock);
         int got_any = 0;
+        int last_n = 0;
         for (int burst = 0; burst < 24; burst++) {
             uint64_t now = boottime_ns();
-            n = nanohub_xfer_locked(CMD_COMMS_READ_EVENT, (const uint8_t *)&now, 8,
-                                    &rreason, buf, sizeof(buf));
-            if (rreason != CMD_COMMS_READ_EVENT || n <= 0)
+            last_n = nanohub_xfer_locked(CMD_COMMS_READ_EVENT, (const uint8_t *)&now, 8,
+                                         &rreason, buf, sizeof(buf));
+            if (last_n < 0 || rreason != CMD_COMMS_READ_EVENT || last_n == 0)
                 break;
             got_any++;
-            nanohub_handle_event(buf, n);
+            nanohub_handle_event(buf, last_n);
+        }
+
+        if (got_any > 0) {
+            spi_fail_streak = 0;
+            empty_cont_streak = 0;
+            soft_retried = false;
+        } else if (last_n < 0) {
+            spi_fail_streak++;
+            if (spi_fail_streak >= 15) {
+                spi_fail_streak = 0;
+                empty_cont_streak = 0;
+                soft_retried = false;
+                nanohub_recover_locked(true);
+            }
+        } else {
+            spi_fail_streak = 0;
+            if (any_continuous_enabled()) {
+                empty_cont_streak++;
+                if (empty_cont_streak >= 250) {
+                    empty_cont_streak = 0;
+                    nanohub_recover_locked(soft_retried);
+                    soft_retried = !soft_retried;
+                }
+            } else {
+                empty_cont_streak = 0;
+                soft_retried = false;
+            }
         }
         pthread_mutex_unlock(&g_spi_lock);
         usleep(got_any ? 5000 : 10000);

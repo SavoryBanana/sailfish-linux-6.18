@@ -215,6 +215,7 @@ static struct {
     pthread_cond_t cond;
     char gpu_min_path[128];
     bool has_uclamp_topapp;
+    bool has_uclamp_fg;
     bool interactive;
     bool display_inactive;
     bool expensive_rendering;
@@ -245,25 +246,24 @@ static void discover_sysfs_nodes(void) {
             if (read_sysfs_ll(max_path, &max_hz) && max_hz >= 300000000LL) {
                 snprintf(g_pwr.gpu_min_path, sizeof(g_pwr.gpu_min_path),
                          "/sys/class/devfreq/%s/min_freq", de->d_name);
-                /* Speed up GPU devfreq polling from 50ms -> 10ms */
+                /* Speed up GPU devfreq polling from 50ms -> 5ms for blur/QS transitions */
                 char poll_path[160];
                 snprintf(poll_path, sizeof(poll_path),
                          "/sys/class/devfreq/%s/polling_interval", de->d_name);
-                write_sysfs_str(poll_path, "10\n");
+                write_sysfs_str(poll_path, "5\n");
                 break;
             }
         }
         closedir(d);
     }
 
-    /* Tune mainline schedutil rate_limit_us to 1ms for fast frequency ramp */
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "1000\n");
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", "1000\n");
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/schedutil/rate_limit_us", "1000\n");
+    /* Tune mainline schedutil rate_limit_us to 0.5ms for WALT-like frequency ramp */
+    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "500\n");
 
-    /* Enable mainline uclamp latency-sensitive wakeup placement for UI tasks */
+    /* Enable mainline uclamp latency-sensitive wakeup placement for UI & SystemUI tasks */
     write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1\n");
     write_sysfs_str("/dev/cpuctl/foreground/cpu.uclamp.latency_sensitive", "1\n");
+    write_sysfs_str("/dev/cpuctl/system/cpu.uclamp.latency_sensitive", "1\n");
 
     /* Cap background tasks to little cores and lower uclamp.max so GApps/bg
      * jobs don't contend with foreground UI on the 2 big Kryo cores. */
@@ -276,6 +276,7 @@ static void discover_sysfs_nodes(void) {
     write_sysfs_str("/dev/cpuset/top-app/cpus", "0-3\n");
 
     g_pwr.has_uclamp_topapp = (access("/dev/cpuctl/top-app/cpu.uclamp.min", W_OK) == 0);
+    g_pwr.has_uclamp_fg = (access("/dev/cpuctl/foreground/cpu.uclamp.min", W_OK) == 0);
 }
 
 static void apply_profile_locked(int profile) {
@@ -286,28 +287,33 @@ static void apply_profile_locked(int profile) {
     const char *p2_min = "307200\n";
     const char *gpu_min = "133000000\n";
     const char *uclamp_min = "0\n";
+    const char *fg_uclamp_min = "0\n";
 
     switch (profile) {
     case PROFILE_LAUNCH:
-        p0_min = "1516800\n";
-        p2_min = "1900800\n";
-        gpu_min = "624000000\n";
-        uclamp_min = "85\n";
+        p0_min = "1324800\n";
+        p2_min = "1747200\n";
+        gpu_min = "560000000\n";
+        uclamp_min = "90\n";
+        fg_uclamp_min = "70\n";
         break;
     case PROFILE_EXPENSIVE:
-        p0_min = "1228800\n";
-        p2_min = "1593600\n";
-        gpu_min = "560000000\n";
-        uclamp_min = "60\n";
+        /* Rely on uclamp.min rather than pinning CPU scaling_min_freq so idle
+         * cores still drop cleanly to 307 MHz when blurs are static. */
+        gpu_min = "401800000\n";
+        uclamp_min = "55\n";
+        fg_uclamp_min = "45\n";
         break;
     case PROFILE_INTERACTION:
-        p0_min = "1228800\n";
-        p2_min = "1593600\n";
-        gpu_min = "510000000\n";
-        uclamp_min = "50\n";
+        /* Let uclamp.min drive schedutil up on active UI threads without
+         * pinning idle CPUs at high scaling_min_freq. */
+        gpu_min = "401800000\n";
+        uclamp_min = "55\n";
+        fg_uclamp_min = "45\n";
         break;
     case PROFILE_IDLE:
-        uclamp_min = "10\n";
+        uclamp_min = "0\n";
+        fg_uclamp_min = "0\n";
         break;
     case PROFILE_SLEEP:
     default:
@@ -322,6 +328,8 @@ static void apply_profile_locked(int profile) {
                     (profile == PROFILE_SLEEP) ? "auto\n" : "on\n");
     if (g_pwr.has_uclamp_topapp)
         write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.min", uclamp_min);
+    if (g_pwr.has_uclamp_fg)
+        write_sysfs_str("/dev/cpuctl/foreground/cpu.uclamp.min", fg_uclamp_min);
 }
 
 static int compute_profile_locked(int64_t now, int64_t *next_expiry_out) {
@@ -381,13 +389,15 @@ static void *power_worker_fn(void *arg) {
 }
 
 static void handle_set_boost(int32_t boost_type, int32_t duration_ms) {
-    if (boost_type != BOOST_INTERACTION && boost_type != BOOST_DISPLAY_UPDATE_IMMINENT)
+    /* Only boost on real user interaction; DISPLAY_UPDATE_IMMINENT fires on
+     * every idle repaint (e.g. blinking cursor / status bar) and would keep
+     * frequencies elevated unnecessarily. */
+    if (boost_type != BOOST_INTERACTION)
         return;
 
     int32_t ms = duration_ms;
-    if (ms <= 0) ms = 250;
-    if (ms < 80) ms = 80;
-    if (ms > 1500) ms = 1500;
+    if (ms <= 0 || ms < 300) ms = 300;
+    if (ms > 1200) ms = 1200;
 
     int64_t until = mono_ns() + (int64_t)ms * 1000000LL;
     pthread_mutex_lock(&g_pwr.lock);
@@ -412,7 +422,7 @@ static void handle_set_mode(int32_t mode_type, bool enabled) {
     case MODE_INTERACTIVE:
         g_pwr.interactive = enabled;
         if (enabled) {
-            int64_t wake_boost = now + 350000000LL;
+            int64_t wake_boost = now + 1000000000LL;
             if (wake_boost > g_pwr.boost_until_ns)
                 g_pwr.boost_until_ns = wake_boost;
         }

@@ -466,15 +466,28 @@
  * (0.96V-1.015V, <= 1.59 GHz cluster0 / <= 1.90 GHz cluster1) since dynamic
  * CPRh rail scaling is not active on mainline MSM8996.
  */
+&cpu0 {
+	dynamic-power-coefficient = <150>;
+};
+
+&cpu1 {
+	dynamic-power-coefficient = <150>;
+};
+
+&cpu2 {
+	dynamic-power-coefficient = <300>;
+};
+
+&cpu3 {
+	dynamic-power-coefficient = <300>;
+};
+
 &cluster0_opp {
 	/delete-node/ opp-1996800000;
 	/delete-node/ opp-2188800000;
 };
 
 &cluster1_opp {
-	/delete-node/ opp-1977600000;
-	/delete-node/ opp-2054400000;
-	/delete-node/ opp-2150400000;
 	/delete-node/ opp-2246400000;
 	/delete-node/ opp-2342400000;
 };
@@ -623,6 +636,7 @@
 
 &usb3 {
 	status = "okay";
+	extcon = <&pmi8994_charger>;
 	qcom,select-utmi-as-pipe-clk;
 };
 

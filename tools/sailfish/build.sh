@@ -109,6 +109,11 @@ chmod +x "$SCRIPT_DIR/vibrator_hal/build.sh"
 cp "$SCRIPT_DIR/vibrator_hal/vibrator_hal" "$OUT_DIR/initramfs_root/tools/vibrator_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/vibrator_hal"
 
+chmod +x "$SCRIPT_DIR/usb_hal/build.sh"
+"$SCRIPT_DIR/usb_hal/build.sh"
+cp "$SCRIPT_DIR/usb_hal/usb_hal" "$OUT_DIR/initramfs_root/tools/usb_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/usb_hal"
+
 chmod +x "$SCRIPT_DIR/lights_hal/build.sh"
 "$SCRIPT_DIR/lights_hal/build.sh"
 cp "$SCRIPT_DIR/lights_hal/lights_hal" "$OUT_DIR/initramfs_root/tools/lights_hal"

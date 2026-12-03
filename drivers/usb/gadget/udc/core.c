@@ -1156,6 +1156,10 @@ static void vbus_event_work(struct work_struct *work)
 
 	mutex_lock(&udc->connect_lock);
 	usb_udc_connect_control_locked(udc);
+	if (!udc->vbus && udc->driver && udc->driver->disconnect) {
+		udc->driver->disconnect(udc->gadget);
+		usb_gadget_set_state(udc->gadget, USB_STATE_NOTATTACHED);
+	}
 	mutex_unlock(&udc->connect_lock);
 }
 
