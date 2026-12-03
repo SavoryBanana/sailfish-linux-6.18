@@ -1,34 +1,37 @@
 # Google Pixel (`sailfish`) — Linux 6.18 & Android 17
 
-Mainline/ACK **Linux 6.18.32** (`android17-6.18`) board support, device tree, drivers, and native Android 17 AIDL HALs for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** running an **Android 17 QPR3 Beta 4 AOSP GSI** over untouched stock Android 10 `vendor_a`.
+Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree, drivers, and native Android 17 AIDL HALs for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** running an **Android 17 QPR3 Beta 5 AOSP GSI** over untouched stock Android 10 `vendor_a`.
 
 ## Hardware & System Status
 
 | Component | Implementation | Status |
 | :--- | :--- | :--- |
-| **CPU & Scheduler** | Kryo 4-core (1.59 / 1.90 GHz), `schedutil`, `uclamp`, MGLRU | **Working** |
+| **CPU & Scheduler** | Kryo 4-core (1.59 / 1.90 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | **Working** |
 | **Power & Deep Sleep** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, `CONFIG_PM_WAKELOCKS` & `PM_AUTOSLEEP` | **Working** |
 | **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (`FD_MESA_DEBUG=noubwc`) | **Working** |
-| **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, native AIDL Composer3 with 6-plane Hybrid/NV12 HW overlays & DRM VBLANK VSYNC | **Working** |
+| **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, hardware TE tearcheck, native AIDL Composer3 with 6-plane Hybrid/NV12 HW overlays & DRM VBLANK VSYNC | **Working** |
 | **Touchscreen** | Synaptics S3708AR (`rmi4_i2c`), multi-touch & pressure | **Working** |
+| **Cellular Data & Voice** | MDM/MSS modem (`qcom_q6v5_mss`), IPAv2 `rmnet_data0` mobile data, `sailfish_q6voice` (ADSP MVM/CVS/CVP) in-call voice audio, native AIDL `IRadio` | **Working** |
+| **GPS / GNSS** | Modem QMI LOC over QRTR, native AIDL `IGnss` V8 | **Working** |
+| **Sensors** | STM32F411 Nanohub over SPI (`blsp1_spi6`), native AIDL `ISensors` V3 (BMI160 Accel/Gyro, BMM150 Mag, BMP280 Baro, TMD4903 ALS/Prox + AOSP fused sensors) | **Working** |
 | **Wi-Fi & Bluetooth** | QCA6174A (`ath10k_pci` + `hci_qca`), native AIDL `IBluetoothHci` & `IHostapd` | **Working** |
+| **NFC** | NXP PN551 (`nxp-nci`), native AIDL `INfc` | **Working** |
 | **Audio & Microphone** | WCD9335 + TFA989x speaker/earpiece/headphone output, built-in `DMIC2`/`DMIC5` mic, native AIDL `IAudio` | **Working** |
 | **Haptics** | PMI8994 SPMI LRA (`qcom-spmi-haptics`), native AIDL `IVibrator` V2 | **Working** |
-| **RGB LED & Torch** | PMI8994 LPG RGB (`leds-qcom-lpg`, AIDL `ILights` V2) & dual-channel rear torch (`leds-qcom-pmi8994-flash`, `/sys/class/leds/led:torch_{0,1}`) | **Working** |
+| **RGB LED & Flashlight** | PMI8994 LPG RGB (`leds-qcom-lpg`, AIDL `ILights` V2) & dual-channel rear torch (`leds-qcom-pmi8994-flash`, Quick Settings tile via `ICameraProvider`) | **Working** |
 | **Battery & Charging** | PMI8994 SMBCHG + Fuel Gauge (`qcom_smbb`), 1.5A USB charging & monotonic SoC/voltage | **Working** |
-| **Storage & GMS** | UFS 2.0 (`624000.ufshc`), read-only `/` for ART AOT, zero-repartition GMS `overlayfs` (`/data/local/gms`) | **Working** |
-| **Debug & Crash Logs** | DWC3 USB CDC-ACM root shell (`18d1:d001`) + 1 MB `ramoops` (`0x83500000`) | **Working** |
+| **Storage, Security & Boot** | UFS 2.0 (`624000.ufshc`), read-only `/` for ART AOT, persistent Lockscreen PIN/password (`IGatekeeper`), zero-repartition GMS `overlayfs`, direct Android boot, `adb reboot` / `bootloader` & 1 MB `ramoops` (`0x83500000`) | **Working** |
 
-### Known Limitations / In Progress
-- **Camera / Quick Settings Flashlight:** Rear torch LEDs work via sysfs; minimal `ICameraProvider` AIDL HAL for the Quick Settings tile is planned.
+### Known Limitations / Remaining
+- **Camera Capture (Rear IMX378 / Front IMX179):** `camera_hal` currently drives the Quick Settings flashlight; full V4L2 `qcom-camss` photo/video capture is not wired yet.
 - **Hardware Video Decode (`qcom-venus`):** Software Codec2 is used (mainline V4L2 Venus requires a `v4l2_codec2` HAL and non-passthrough SMMU domain).
-- **Sensors & Fingerprint:** Stub `ISensors` V3 HAL (no SLPI/IIO sensor bridge yet); fingerprint sensor not yet wired.
+- **Fingerprint (FPC1020):** Pixel Imprint capacitive sensor is not wired yet (requires TrustZone `qseecom` bridge + `IFingerprint` AIDL HAL).
 
 ## Build & Flash
 
 ### Prerequisites (Ubuntu / Debian)
 ```bash
-sudo apt install -y build-essential bison flex libssl-dev libelf-dev bc clang lld llvm gcc-aarch64-linux-gnu fastboot picocom
+sudo apt install -y build-essential bison flex libssl-dev libelf-dev bc clang lld llvm gcc-aarch64-linux-gnu fastboot
 ```
 
 ### Build `out/boot.img`
@@ -42,17 +45,15 @@ To rebuild individual native HALs in `tools/sailfish/<hal>/`:
 ./tools/sailfish/composer_hal/build.sh
 ./tools/sailfish/power_hal/build.sh
 ./tools/sailfish/audio_hal/build.sh
+./tools/sailfish/sensors_hal/build.sh
 ```
 
-### Flash & Console
+### Flash
 ```bash
 # Flash Android 17 GSI once (if not already installed)
 fastboot flash system out/system.img
 
-# Boot from RAM or flash to boot partition
+# Flash kernel boot image
 fastboot flash boot out/boot.img
 fastboot reboot
-
-# Attach to USB CDC-ACM root shell
-sudo picocom -b 115200 /dev/ttyACM0
 ```
