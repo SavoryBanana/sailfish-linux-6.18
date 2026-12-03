@@ -322,8 +322,17 @@ int reboot_pid_ns(struct pid_namespace *pid_ns, int cmd)
 	if (pid_ns == &init_pid_ns)
 		return 0;
 
-	pr_emerg("[sailfish-reboot] Intercepted reboot(cmd=0x%x) from child pid_ns (%s) — keeping phone alive!\n",
-		 cmd, current->comm);
+	/*
+	 * Android /system/bin/init runs in a child pid_ns under sailfish-init
+	 * (same init_user_ns, CAP_SYS_BOOT already verified by sys_reboot).
+	 * Pass through to real kernel_restart()/kernel_power_off() so
+	 * adb reboot, adb reboot bootloader, and Power Menu restart/poweroff work.
+	 */
+	if (pid_ns->user_ns == &init_user_ns) {
+		pr_info("[sailfish-reboot] Passing through reboot(cmd=0x%x) from %s\n",
+			cmd, current->comm);
+		return 0;
+	}
 
 	switch (cmd) {
 	case LINUX_REBOOT_CMD_RESTART2:
