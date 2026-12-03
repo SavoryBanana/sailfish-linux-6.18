@@ -3579,7 +3579,7 @@
 				qcom,smd-edge = <1>;
 				qcom,remote-pid = <2>;
 
-				apr {
+				adsp_apr: apr {
 					power-domains = <&gcc HLOS1_VOTE_LPASS_ADSP_GDSC>;
 					compatible = "qcom,apr-v2";
 					qcom,smd-channels = "apr_audio_svc";

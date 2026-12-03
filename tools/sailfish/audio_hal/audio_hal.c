@@ -258,6 +258,8 @@ static void alsa_set_out_route(int port_id, bool enable) {
         alsa_ctl_set(ctl, "SLIM RX0 MUX", 0, "ZERO");
         alsa_ctl_set(ctl, "SLIM RX1 MUX", 0, "ZERO");
         alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP0", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP1", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0 INTERP", 0, "ZERO");
         alsa_ctl_set(ctl, "RX INT1_1 MIX1 INP0", 0, "ZERO");
         alsa_ctl_set(ctl, "RX INT2_1 MIX1 INP0", 0, "ZERO");
         alsa_ctl_set(ctl, "COMP1 Switch", 0, NULL);
@@ -270,11 +272,15 @@ static void alsa_set_out_route(int port_id, bool enable) {
         /* 3.5mm Headphones (WCD9335 HPHL + HPHR over SLIMBUS_6_RX) */
         alsa_ctl_set(ctl, "QUAT_MI2S_RX Audio Mixer MultiMedia1", 0, NULL);
         alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP0", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP1", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0 INTERP", 0, "ZERO");
         alsa_ctl_set(ctl, "SLIMBUS_6_RX Audio Mixer MultiMedia1", 1, NULL);
         alsa_ctl_set(ctl, "SLIM RX0 MUX", 0, "AIF4_PB");
         alsa_ctl_set(ctl, "SLIM RX1 MUX", 0, "AIF4_PB");
         alsa_ctl_set(ctl, "RX INT1_1 MIX1 INP0", 0, "RX0");
         alsa_ctl_set(ctl, "RX INT2_1 MIX1 INP0", 0, "RX1");
+        alsa_ctl_set(ctl, "RX INT1 INTERP", 0, "RX INT1 MIX2");
+        alsa_ctl_set(ctl, "RX INT2 INTERP", 0, "RX INT2 MIX2");
         alsa_ctl_set(ctl, "RX INT1 DEM MUX", 0, "CLSH_DSM_OUT");
         alsa_ctl_set(ctl, "RX INT2 DEM MUX", 0, "CLSH_DSM_OUT");
         alsa_ctl_set(ctl, "RX1 Digital Volume", 84, NULL);
@@ -288,14 +294,27 @@ static void alsa_set_out_route(int port_id, bool enable) {
         alsa_ctl_set(ctl, "RX INT2_1 MIX1 INP0", 0, "ZERO");
         alsa_ctl_set(ctl, "COMP1 Switch", 0, NULL);
         alsa_ctl_set(ctl, "COMP2 Switch", 0, NULL);
-        alsa_ctl_set(ctl, "SLIMBUS_6_RX Audio Mixer MultiMedia1", 1, NULL);
-        alsa_ctl_set(ctl, "SLIM RX0 MUX", 0, "AIF4_PB");
-        alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP0", 0, "RX0");
-        alsa_ctl_set(ctl, "RX INT0 DEM MUX", 0, "CLSH_DSM_OUT");
-        alsa_ctl_set(ctl, "RX0 Digital Volume", 84, NULL);
+        int r1 = alsa_ctl_set(ctl, "SLIMBUS_6_RX Audio Mixer MultiMedia1", 1, NULL);
+        int r2 = alsa_ctl_set(ctl, "SLIM RX0 MUX", 0, "AIF4_PB");
+        int r3 = alsa_ctl_set(ctl, "SLIM RX1 MUX", 0, "ZERO");
+        int r4 = alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP0", 0, "RX0");
+        int r5 = alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP1", 0, "ZERO");
+        int r6 = alsa_ctl_set(ctl, "RX INT0 INTERP", 0, "RX INT0 MIX2");
+        int r7 = alsa_ctl_set(ctl, "RX INT0 DEM MUX", 0, "CLSH_DSM_OUT");
+        int r8 = alsa_ctl_set(ctl, "RX0 Digital Volume", 84, NULL);
+        int r9 = alsa_ctl_set(ctl, "EAR PA Volume", 2, NULL);
+        log_msg("EAR route ON: mm1=%d rx0=%d rx1=%d i0=%d i1=%d int0=%d dem=%d vol=%d pa=%d",
+                r1, r2, r3, r4, r5, r6, r7, r8, r9);
     } else {
         /* Speaker (TFA9891 over QUAT_MI2S_RX) */
         alsa_ctl_set(ctl, "SLIMBUS_6_RX Audio Mixer MultiMedia1", 0, NULL);
+        alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP0", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0_1 MIX1 INP1", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT0 INTERP", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT1_1 MIX1 INP0", 0, "ZERO");
+        alsa_ctl_set(ctl, "RX INT2_1 MIX1 INP0", 0, "ZERO");
+        alsa_ctl_set(ctl, "SLIM RX0 MUX", 0, "ZERO");
+        alsa_ctl_set(ctl, "SLIM RX1 MUX", 0, "ZERO");
         alsa_ctl_set(ctl, "COMP1 Switch", 0, NULL);
         alsa_ctl_set(ctl, "COMP2 Switch", 0, NULL);
         alsa_ctl_set(ctl, "Amp Input", 0, "Left");
@@ -464,6 +483,141 @@ static int alsa_pcm_open_mic(void) {
     }
     log_msg("Opened ALSA mic /dev/snd/pcmC0D1c (48kHz S16_LE %dch %ux%u)", ch, pcnt, psize);
     return fd;
+}
+
+/* =========================================================================
+ * Cellular Voice Call (Q6Voice MVM/CVS/CVP + AFE hold PCMs)
+ * ========================================================================= */
+
+static _Atomic bool g_voice_running = false;
+static pthread_t g_voice_thread;
+static pthread_mutex_t g_voice_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void q6voice_cmd(const char *cmd) {
+    int fd = open("/dev/q6voice", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        log_msg("q6voice_cmd(%s): open /dev/q6voice failed: %s", cmd, strerror(errno));
+        return;
+    }
+    ssize_t w = write(fd, cmd, strlen(cmd));
+    log_msg("q6voice_cmd(%s): w=%zd err=%d", cmd, w, w < 0 ? errno : 0);
+    close(fd);
+}
+
+static const char *voice_route_name(int port_id) {
+    if (port_id == 4) return "headphones";
+    if (port_id == 3) return "earpiece";
+    return "speaker";
+}
+
+static _Atomic bool g_voice_tx_stop = false;
+
+static void *voice_tx_drain_fn(void *arg) {
+    int tx_fd = *(int *)arg;
+    int16_t cap_buf[960 * 2];
+    while (!atomic_load(&g_voice_tx_stop) && atomic_load(&g_voice_running)) {
+        struct snd_xferi xr = { .buf = cap_buf, .frames = 960, .result = 0 };
+        if (ioctl(tx_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xr) < 0) {
+            if (errno == EPIPE) {
+                (void)ioctl(tx_fd, SNDRV_PCM_IOCTL_PREPARE);
+                (void)ioctl(tx_fd, SNDRV_PCM_IOCTL_START);
+            } else {
+                usleep(10000);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *voice_call_thread_fn(void *arg) {
+    (void)arg;
+    int rx_fd = -1;
+    int tx_fd = -1;
+    bool tx_thread_up = false;
+    pthread_t tx_thread;
+    int cur_port = -1;
+    int16_t silence[960 * 2];
+    memset(silence, 0, sizeof(silence));
+
+    while (atomic_load(&g_voice_running)) {
+        int want_port = atomic_load(&g_active_out_port);
+        if (rx_fd < 0 || tx_fd < 0 || want_port != cur_port) {
+            if (cur_port >= 0) {
+                q6voice_cmd("stop");
+            }
+            if (tx_thread_up) {
+                atomic_store(&g_voice_tx_stop, true);
+                if (tx_fd >= 0) (void)ioctl(tx_fd, SNDRV_PCM_IOCTL_DROP);
+                pthread_join(tx_thread, NULL);
+                tx_thread_up = false;
+            }
+            if (rx_fd >= 0) {
+                close(rx_fd);
+                rx_fd = -1;
+            }
+            if (tx_fd >= 0) {
+                close(tx_fd);
+                tx_fd = -1;
+            }
+
+            /* Open RX and TX ALSA PCMs to keep Q6AFE ports + WCD9335/TFA9891 active */
+            rx_fd = alsa_pcm_open_speaker();
+            tx_fd = alsa_pcm_open_mic();
+            if (rx_fd >= 0 && tx_fd >= 0) {
+                /* Prime 4 playback periods (80ms) & start dedicated TX drain thread */
+                struct snd_xferi xw = { .buf = silence, .frames = 960, .result = 0 };
+                for (int i = 0; i < 4; i++)
+                    (void)ioctl(rx_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xw);
+                (void)ioctl(tx_fd, SNDRV_PCM_IOCTL_START);
+                atomic_store(&g_voice_tx_stop, false);
+                if (pthread_create(&tx_thread, NULL, voice_tx_drain_fn, &tx_fd) == 0)
+                    tx_thread_up = true;
+                cur_port = want_port;
+                q6voice_cmd(voice_route_name(cur_port));
+            } else {
+                if (rx_fd >= 0) { close(rx_fd); rx_fd = -1; }
+                if (tx_fd >= 0) { close(tx_fd); tx_fd = -1; }
+                usleep(100000);
+                continue;
+            }
+        }
+
+        /* Keep RX PCM fed smoothly so AFE/SLIMbus never xruns */
+        struct snd_xferi xw = { .buf = silence, .frames = 960, .result = 0 };
+        if (ioctl(rx_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xw) < 0 && errno == EPIPE)
+            (void)ioctl(rx_fd, SNDRV_PCM_IOCTL_PREPARE);
+    }
+
+    q6voice_cmd("stop");
+    if (tx_thread_up) {
+        atomic_store(&g_voice_tx_stop, true);
+        if (tx_fd >= 0) (void)ioctl(tx_fd, SNDRV_PCM_IOCTL_DROP);
+        pthread_join(tx_thread, NULL);
+    }
+    if (rx_fd >= 0) close(rx_fd);
+    if (tx_fd >= 0) close(tx_fd);
+    alsa_set_out_route(0, false);
+    alsa_set_mic_route(false);
+    return NULL;
+}
+
+static void voice_call_set_active(bool active) {
+    pthread_mutex_lock(&g_voice_lock);
+    bool was_running = atomic_load(&g_voice_running);
+    if (active && !was_running) {
+        atomic_store(&g_voice_running, true);
+        if (pthread_create(&g_voice_thread, NULL, voice_call_thread_fn, NULL) != 0)
+            atomic_store(&g_voice_running, false);
+        else
+            log_msg("Voice call started (Q6Voice)");
+    } else if (!active && was_running) {
+        atomic_store(&g_voice_running, false);
+        pthread_mutex_unlock(&g_voice_lock);
+        pthread_join(g_voice_thread, NULL);
+        log_msg("Voice call stopped (Q6Voice)");
+        return;
+    }
+    pthread_mutex_unlock(&g_voice_lock);
 }
 
 /* =========================================================================
@@ -1160,6 +1314,8 @@ static void *stream_worker(void *arg) {
         case CMD_START:
             if (st->is_bt_a2dp) {
                 bt_ensure_started();
+            } else if (atomic_load(&g_voice_running)) {
+                if (st->pcm_fd >= 0) { close(st->pcm_fd); st->pcm_fd = -1; }
             } else if (st->pcm_fd < 0) {
                 st->pcm_fd = alsa_pcm_open_speaker();
             }
@@ -1183,6 +1339,9 @@ static void *stream_worker(void *arg) {
                 if (st->is_bt_a2dp) {
                     bt_ensure_started();
                     bt_write_pcm(pcm_buf, got);
+                } else if (atomic_load(&g_voice_running)) {
+                    if (st->pcm_fd >= 0) { close(st->pcm_fd); st->pcm_fd = -1; }
+                    if (frames > 0) usleep((useconds_t)((uint64_t)frames * 1000000ULL / 48000ULL));
                 } else {
                     if (st->pcm_fd < 0)
                         st->pcm_fd = alsa_pcm_open_speaker();
@@ -1755,8 +1914,17 @@ static binder_status_t on_transact_module(AIBinder *b, transaction_code_t code,
     if (handle_common_meta(code, out) == STATUS_OK) return STATUS_OK;
 
     switch (code) {
+    case 28: { /* updateAudioMode(AudioMode mode) */
+        int32_t mode = 0;
+        if (!is_a2dp && g_bn.readInt32(in, &mode) == STATUS_OK) {
+            log_msg("IModule/default: updateAudioMode(%d)", mode);
+            voice_call_set_active(mode == 2 /* AUDIO_MODE_IN_CALL */);
+        }
+        g_bn.writeInt32(out, STATUS_OK);
+        return STATUS_OK;
+    }
+
     case 1:  /* setModuleDebug */
-    case 28: /* updateAudioMode */
     case 29: /* updateScreenRotation */
     case 30: /* updateScreenState */
     case 34: /* setVendorParameters */

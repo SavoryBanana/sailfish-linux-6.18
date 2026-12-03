@@ -129,6 +129,11 @@ chmod +x "$SCRIPT_DIR/nfc_hal/build.sh"
 cp "$SCRIPT_DIR/nfc_hal/nfc_hal" "$OUT_DIR/initramfs_root/tools/nfc_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/nfc_hal"
 
+chmod +x "$SCRIPT_DIR/gnss_hal/build.sh"
+"$SCRIPT_DIR/gnss_hal/build.sh"
+cp "$SCRIPT_DIR/gnss_hal/gnss_hal" "$OUT_DIR/initramfs_root/tools/gnss_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/gnss_hal"
+
 chmod +x "$SCRIPT_DIR/sensors_hal/build.sh"
 "$SCRIPT_DIR/sensors_hal/build.sh"
 cp "$SCRIPT_DIR/sensors_hal/sensors_hal" "$OUT_DIR/initramfs_root/tools/sensors_hal"

@@ -1026,6 +1026,23 @@
 	status = "okay";
 };
 
+&adsp_apr {
+	service@9 {
+		reg = <APR_SVC_ADSP_MVM>;
+		compatible = "qcom,q6mvm";
+	};
+
+	service@a {
+		reg = <APR_SVC_ADSP_CVS>;
+		compatible = "qcom,q6cvs";
+	};
+
+	service@b {
+		reg = <APR_SVC_ADSP_CVP>;
+		compatible = "qcom,q6cvp";
+	};
+};
+
 &q6asmdai {
 	#address-cells = <1>;
 	#size-cells = <0>;

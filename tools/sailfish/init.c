@@ -3597,6 +3597,10 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    chown nfc:nfc /dev/pn544 2>/dev/null || true\n"
         "    chmod 0660 /dev/pn544 2>/dev/null || true\n"
         "    chcon u:object_r:nfc_device:s0 /dev/pn544 2>/dev/null || true\n"
+        "fi\n"
+        "if [ -c /dev/q6voice ]; then\n"
+        "    chmod 0666 /dev/q6voice 2>/dev/null || true\n"
+        "    chcon u:object_r:audio_device:s0 /dev/q6voice 2>/dev/null || true\n"
         "fi\n";
     write_file_str("/tmp/sailfish_ensure_user0.sh", ensure_user0_sh);
     chmod("/tmp/sailfish_ensure_user0.sh", 0755);
@@ -3691,6 +3695,12 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    class hal\n"
         "    user root\n"
         "    group nfc system\n"
+        "\n"
+        "service sailfish_gnss_aidl /system/bin/android.hardware.gnss-service.sailfish\n"
+        "    interface aidl android.hardware.gnss.IGnss/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system gps inet\n"
         "\n"
         "service sailfish_sensors_aidl /system/bin/android.hardware.sensors-service.sailfish\n"
         "    interface aidl android.hardware.sensors.ISensors/default\n"
@@ -4170,6 +4180,28 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
+    /* Automated: Install AIDL GNSS HAL (IGnss/default over QMI LOC / QRTR) */
+    if (access("/tools/gnss_hal", F_OK) == 0) {
+        const char *gnss_dst = "/mnt/system_a/system/bin/android.hardware.gnss-service.sailfish";
+        const char *gnss_lbl = "u:object_r:hal_gnss_default_exec:s0";
+        umount_all(gnss_dst);
+        unlink(gnss_dst);
+        if (copy_file("/tools/gnss_hal", gnss_dst)) {
+            chmod(gnss_dst, 0755);
+            set_selinux_label(gnss_dst, gnss_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.gnss-service.sailfish\n");
+        } else if (copy_file("/tools/gnss_hal", "/tmp/gnss_hal")) {
+            chmod("/tmp/gnss_hal", 0755);
+            set_selinux_label("/tmp/gnss_hal", gnss_lbl);
+            int gfd = open(gnss_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (gfd >= 0) close(gfd);
+            if (bind_mount_clean("/tmp/gnss_hal", gnss_dst) == 0) {
+                set_selinux_label(gnss_dst, gnss_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.gnss-service.sailfish\n");
+            }
+        }
+    }
+
     /* Automated: Install AIDL Sensors HAL stub (ISensors/default, 0 sensors) so
      * SensorService/SystemSensorManager don't block on the absent HIDL nanohub HAL */
     if (access("/tools/sensors_hal", F_OK) == 0) {
@@ -4427,6 +4459,11 @@ static bool prepare_android_rootfs(bool for_shell) {
             "        <name>android.hardware.nfc</name>\n"
             "        <version>1</version>\n"
             "        <fqname>INfc/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.gnss</name>\n"
+            "        <version>8</version>\n"
+            "        <fqname>IGnss/default</fqname>\n"
             "    </hal>\n"
             "    <hal format=\"hidl\">\n"
             "        <name>android.hardware.health</name>\n"
