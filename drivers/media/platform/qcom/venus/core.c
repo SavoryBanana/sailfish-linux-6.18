@@ -551,6 +551,9 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_of_depopulate;
 
+	if (!dev->pm_domain)
+		pm_runtime_forbid(dev);
+
 	ret = pm_runtime_put_sync(dev);
 	if (ret) {
 		pm_runtime_get_noresume(dev);
@@ -639,6 +642,9 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	struct venus_core *core = dev_get_drvdata(dev);
 	const struct venus_pm_ops *pm_ops = core->pm_ops;
 	int ret;
+
+	if (!dev->pm_domain)
+		return 0;
 
 	ret = hfi_core_suspend(core);
 	if (ret)

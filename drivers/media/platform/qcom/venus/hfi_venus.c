@@ -131,7 +131,7 @@ struct venus_hfi_device {
 
 static bool venus_pkt_debug;
 int venus_fw_debug = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
-static bool venus_fw_low_power_mode = true;
+static bool venus_fw_low_power_mode = false;
 static int venus_hw_rsp_timeout = 1000;
 static bool venus_fw_coverage;
 
@@ -996,7 +996,7 @@ static void venus_flush_debug_queue(struct venus_hfi_device *hdev)
 		if (pkt->hdr.pkt_type != HFI_MSG_SYS_COV) {
 			struct hfi_msg_sys_debug_pkt *pkt = packet;
 
-			dev_dbg(dev, VDBGFW "%s", pkt->msg_data);
+			dev_info(dev, VDBGFW "%s", pkt->msg_data);
 		}
 	}
 }
@@ -1100,6 +1100,14 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 	res = hdev->core->res;
 	pkt = hdev->pkt_buf;
 
+
+	if (hdev->irq_status & WRAPPER_INTR_STATUS_A2HWD_MASK) {
+		dev_err_ratelimited(core->dev, "venus watchdog timeout (0x%08x)\n", hdev->irq_status);
+		venus_sfr_print(hdev);
+		writel(0xffffffff, core->wrapper_base + WRAPPER_INTR_MASK);
+		hdev->irq_status = 0;
+		return IRQ_HANDLED;
+	}
 
 	while (!venus_iface_msgq_read(hdev, pkt)) {
 		msg_ret = hfi_process_msg_packet(core, pkt);

@@ -522,8 +522,12 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			put_ts_metadata(inst, vbuf);
 
+		inst->last_in_addr = fdata.device_addr;
+		inst->last_in_size = fdata.alloc_len;
 		venus_pm_load_scale(inst);
 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		inst->last_out_addr = fdata.device_addr;
+		inst->last_out_size = fdata.alloc_len;
 		if (inst->session_type == VIDC_SESSION_TYPE_ENC)
 			fdata.buffer_type = HFI_BUFFER_OUTPUT;
 		else
@@ -1479,6 +1483,13 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
+
+	if (vb->memory == V4L2_MEMORY_DMABUF) {
+		struct venus_buffer *buf = to_venus_buffer(vbuf);
+
+		buf->size = vb2_plane_size(vb, 0);
+		buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	}
 
 	return 0;
 }

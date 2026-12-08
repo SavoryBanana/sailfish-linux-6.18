@@ -575,7 +575,10 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
 			fdata.device_addr = 0;
-		else
+		else if (IS_V3(inst->core)) {
+			fdata.device_addr = inst->last_in_addr ? inst->last_in_addr : 0x80000000;
+			fdata.alloc_len = inst->last_in_size ? inst->last_in_size : PAGE_SIZE;
+		} else
 			fdata.device_addr = 0xdeadb000;
 
 		ret = hfi_session_process_buf(inst, &fdata);

@@ -1,0 +1,7 @@
+<manifest version="9.0" type="framework">
+    <hal format="aidl">
+        <name>android.hardware.media.c2</name>
+        <version>3</version>
+        <fqname>IComponentStore/default</fqname>
+    </hal>
+</manifest>

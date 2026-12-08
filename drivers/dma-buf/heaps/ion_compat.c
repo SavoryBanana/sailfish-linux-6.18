@@ -41,6 +41,15 @@ struct ion_allocation_data_legacy {
 	int handle;
 };
 
+/* Legacy 32-bit compat ION allocation data (20 bytes: u32 len/align/mask/flags + s32 handle) */
+struct ion_allocation_data_compat32 {
+	__u32 len;
+	__u32 align;
+	__u32 heap_id_mask;
+	__u32 flags;
+	__s32 handle;
+};
+
 struct ion_compat_client {
 	struct idr idr;
 	spinlock_t lock;
@@ -109,6 +118,7 @@ static long ion_compat_ioctl(struct file *file, unsigned int cmd, unsigned long 
 		unsigned int heap_id_mask = 0;
 		unsigned int flags = 0;
 		bool is_v2 = false;
+		bool is_compat32 = false;
 
 		if (size == sizeof(struct ion_allocation_data_v2)) {
 			struct ion_allocation_data_v2 d2;
@@ -118,6 +128,15 @@ static long ion_compat_ioctl(struct file *file, unsigned int cmd, unsigned long 
 			heap_id_mask = d2.heap_id_mask;
 			flags = d2.flags;
 			is_v2 = true;
+		} else if (size == sizeof(struct ion_allocation_data_compat32)) {
+			struct ion_allocation_data_compat32 d32;
+			if (copy_from_user(&d32, uarg, sizeof(d32)))
+				return -EFAULT;
+			len = d32.len;
+			align = d32.align;
+			heap_id_mask = d32.heap_id_mask;
+			flags = d32.flags;
+			is_compat32 = true;
 		} else {
 			struct ion_allocation_data_legacy d1;
 			size_t copy_sz = min_t(size_t, (size_t)size, sizeof(d1));
@@ -183,9 +202,10 @@ static long ion_compat_ioctl(struct file *file, unsigned int cmd, unsigned long 
 				return handle;
 			}
 
-			/* In 64-bit legacy ION, handle is at offset 24 (whether int or long) */
-			if (size >= 28) {
-				if (copy_to_user((char __user *)uarg + 24, &handle, sizeof(handle))) {
+			/* Write handle back at offset 16 (32-bit compat) or offset 24 (64-bit legacy) */
+			size_t handle_off = is_compat32 ? 16 : 24;
+			if (size >= handle_off + sizeof(handle)) {
+				if (copy_to_user((char __user *)uarg + handle_off, &handle, sizeof(handle))) {
 					spin_lock(&client->lock);
 					idr_remove(&client->idr, handle);
 					spin_unlock(&client->lock);

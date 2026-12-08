@@ -392,7 +392,9 @@ static void handle_qmi_request(int sock, const struct sockaddr_qrtr *src,
 static void start_modem_rproc(void) {
     int pfd = open("/sys/module/firmware_class/parameters/path", O_WRONLY | O_CLOEXEC);
     if (pfd >= 0) {
-        const char *mpath = "/mnt/vendor/modem_fw";
+        /* firmware_loader reads from PID 1's initramfs mount namespace (initns),
+         * where modem firmware is staged in /tools/firmware and /mnt/system_a/mnt/vendor/modem_fw. */
+        const char *mpath = "/tools/firmware,/mnt/system_a/mnt/vendor/modem_fw,/mnt/vendor/modem_fw";
         (void)write(pfd, mpath, strlen(mpath));
         close(pfd);
     }
@@ -406,7 +408,7 @@ static void start_modem_rproc(void) {
     }
     pfd = open("/sys/module/firmware_class/parameters/path", O_WRONLY | O_CLOEXEC);
     if (pfd >= 0) {
-        const char *defpath = "/vendor/firmware,/tools/firmware";
+        const char *defpath = "/tools/firmware,/vendor/firmware";
         (void)write(pfd, defpath, strlen(defpath));
         close(pfd);
     }

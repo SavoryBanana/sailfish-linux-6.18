@@ -249,15 +249,17 @@ static bool compute_layout(const buf_desc_info_t *d, sailfish_gralloc_ints_t *ou
         total_size = (uint64_t)stride_bytes * (uint64_t)d->height * layers;
     } else if (resolved == HAL_FMT_YCBCR_420_888 || resolved == HAL_FMT_YCRCB_420_SP ||
                resolved == HAL_FMT_YV12) {
-        stride_px = ((uint32_t)d->width + 63U) & ~63U;
+        /* 128-byte Y stride guarantees the half-width UV plane (R8G8) is 64-pixel aligned for
+         * Adreno 530 (fd5 gmem_align_w=64) and matches Qualcomm Venus 128-byte NV12 stride. */
+        stride_px = ((uint32_t)d->width + 127U) & ~127U;
         stride_bytes = stride_px;
-        /* Pad allocation to 32-row aligned height + guard page for Adreno 530 GMEM tiles */
-        total_size = ((uint64_t)stride_bytes * h_gpu_aligned * 3ULL / 2ULL) * layers + 4096ULL;
+        /* Pad allocation to 32-row aligned height + 64 KiB guard for Adreno 530 UCHE/GMEM tiles */
+        total_size = ((uint64_t)stride_bytes * h_gpu_aligned * 3ULL / 2ULL) * layers + 65536ULL;
     } else {
-        /* 64-pixel pitch + 32-row height alignment for Adreno 530 (FD530) GMEM tiles */
+        /* 64-pixel pitch + 32-row height alignment + 64 KiB guard for Adreno 530 (FD530) UCHE/GMEM tiles */
         stride_px = ((uint32_t)d->width + 63U) & ~63U;
         stride_bytes = stride_px * bpp;
-        total_size = (uint64_t)stride_bytes * (uint64_t)h_gpu_aligned * layers + 4096ULL;
+        total_size = (uint64_t)stride_bytes * (uint64_t)h_gpu_aligned * layers + 65536ULL;
     }
 
     total_size = (total_size + 4095ULL) & ~4095ULL;

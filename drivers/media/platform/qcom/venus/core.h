@@ -516,6 +516,10 @@ struct venus_inst {
 	struct completion done;
 	unsigned int error;
 	bool session_error;
+	u32 last_in_addr;
+	u32 last_in_size;
+	u32 last_out_addr;
+	u32 last_out_size;
 	const struct hfi_inst_ops *ops;
 	u32 session_type;
 	union hfi_get_property hprop;

@@ -565,11 +565,24 @@
 };
 
 &venus_smmu {
-	status = "disabled";
+	/delete-property/ power-domains;
+	status = "okay";
 };
 
 &venus {
-	status = "disabled";
+	/delete-property/ power-domains;
+	/delete-property/ interconnects;
+	/delete-property/ interconnect-names;
+	firmware-name = "venus.mbn";
+	status = "okay";
+
+	video-decoder {
+		/delete-property/ power-domains;
+	};
+
+	video-encoder {
+		/delete-property/ power-domains;
+	};
 };
 
 &camss {

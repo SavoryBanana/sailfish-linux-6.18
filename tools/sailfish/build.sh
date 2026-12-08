@@ -114,6 +114,11 @@ chmod +x "$SCRIPT_DIR/usb_hal/build.sh"
 cp "$SCRIPT_DIR/usb_hal/usb_hal" "$OUT_DIR/initramfs_root/tools/usb_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/usb_hal"
 
+chmod +x "$SCRIPT_DIR/codec2_hal/build.sh"
+"$SCRIPT_DIR/codec2_hal/build.sh"
+cp "$SCRIPT_DIR/codec2_hal/codec2_hal" "$OUT_DIR/initramfs_root/tools/codec2_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/codec2_hal"
+
 chmod +x "$SCRIPT_DIR/lights_hal/build.sh"
 "$SCRIPT_DIR/lights_hal/build.sh"
 cp "$SCRIPT_DIR/lights_hal/lights_hal" "$OUT_DIR/initramfs_root/tools/lights_hal"
@@ -185,6 +190,7 @@ cp "$SCRIPT_DIR/android.hardware.graphics.xml" "$OUT_DIR/initramfs_root/tools/an
 cp "$SCRIPT_DIR/android.hardware.power.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.power.xml"
 cp "$SCRIPT_DIR/android.hardware.sensors.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.sensors.xml"
 cp "$SCRIPT_DIR/android.hardware.bluetooth.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.bluetooth.xml"
+cp "$SCRIPT_DIR/android.hardware.media.c2.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.media.c2.xml"
 
 # Note: initramfs_root is embedded directly into the kernel Image via
 # CONFIG_INITRAMFS_SOURCE (compressed with XZ). Provide a minimal valid
@@ -237,7 +243,7 @@ python3 "$SCRIPT_DIR/mkbootimg.py" \
   --ramdisk_offset 0x02800000 \
   --tags_offset 0x02600000 \
   --pagesize 4096 \
-  --cmdline "console=ramoops0 androidboot.hardware=sailfish androidboot.debuggable=1 androidboot.selinux=permissive androidboot.veritymode=disabled root=/dev/ram0 rw rdinit=/init init=/init clk_ignore_unused pd_ignore_unused firmware_class.path=/vendor/firmware,/tools/firmware iommu.passthrough=1 pcie_aspm=off audit=0" \
+  --cmdline "console=ramoops0 androidboot.hardware=sailfish androidboot.debuggable=1 androidboot.selinux=permissive androidboot.veritymode=disabled root=/dev/ram0 rw rdinit=/init init=/init clk_ignore_unused pd_ignore_unused firmware_class.path=/tools/firmware iommu.passthrough=1 pcie_aspm=off audit=0" \
   -o "$OUT_DIR/boot.img"
 
 echo "=== Build Complete: out/boot.img ($(ls -lh "$OUT_DIR/boot.img" | awk '{print $5}')) ==="

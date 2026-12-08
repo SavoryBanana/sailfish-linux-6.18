@@ -3662,6 +3662,31 @@ static int mmcc_msm8996_probe(struct platform_device *pdev)
 		udelay(100);
 		regmap_read(regmap, 0x4024, &val);
 		pr_info("MMCC: GPU_GX_GDSC uncollapsed, status(0x4024)=0x%08x\n", val);
+
+		/*
+		 * Un-collapse MMAGIC_VIDEO, VENUS, VENUS_CORE0, and VENUS_CORE1 GDSCs,
+		 * force SRAM retention/power-on (RETAIN_MEM | RETAIN_PERIPH = BIT(14)|BIT(13))
+		 * on their CXC clock branches, and enable MMAGIC_VIDEO AXI + NOC CFG AHB clocks.
+		 */
+		regmap_update_bits(regmap, 0x119c, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x1194, BIT(0), BIT(0));
+		regmap_update_bits(regmap, 0x1198, BIT(0), BIT(0));
+		regmap_update_bits(regmap, 0x1024, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x1028, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x1034, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x1038, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x1040, BIT(0), 0);
+		regmap_update_bits(regmap, 0x1044, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x1048, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x104c, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		udelay(10);
+		regmap_read(regmap, 0x1024, &val);
+		pr_info("MMCC: VENUS_GDSC uncollapsed, status(0x1024)=0x%08x\n", val);
+		regmap_read(regmap, 0x1040, &val);
+		pr_info("MMCC: VENUS_CORE0_GDSC status(0x1040)=0x%08x\n", val);
 	}
 	return ret;
 }

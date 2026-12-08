@@ -105,6 +105,30 @@ static void init_usb_gadget_configfs(void) {
     mkdir("/sys/kernel/config/usb_gadget/g1/strings/0x409", 0755);
     write_str("/sys/kernel/config/usb_gadget/g1/strings/0x409/manufacturer", "Google\n");
     write_str("/sys/kernel/config/usb_gadget/g1/strings/0x409/product", "Pixel\n");
+    {
+        char cmdline[2048] = {0}, serial[64] = {0};
+        int cfd = open("/proc/cmdline", O_RDONLY);
+        if (cfd >= 0) {
+            ssize_t n = read(cfd, cmdline, sizeof(cmdline) - 1);
+            close(cfd);
+            if (n > 0) {
+                char *p = strstr(cmdline, "androidboot.serialno=");
+                if (p) {
+                    p += 21;
+                    size_t i = 0;
+                    while (p[i] && p[i] != ' ' && p[i] != '\n' && i < sizeof(serial) - 2) {
+                        serial[i] = p[i];
+                        i++;
+                    }
+                    if (i > 0) {
+                        serial[i] = '\n';
+                        serial[i + 1] = '\0';
+                        write_str("/sys/kernel/config/usb_gadget/g1/strings/0x409/serialnumber", serial);
+                    }
+                }
+            }
+        }
+    }
 
     mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1", 0755);
     mkdir("/sys/kernel/config/usb_gadget/g1/configs/c.1/strings/0x409", 0755);
@@ -516,6 +540,8 @@ static void overlay_prop_file(const char *src, const char *tmp, const char *fall
          * and force software A2DP encoding so BT headsets connect without Q6DSP offload */
         fputs("bluetooth.profile.a2dp.source.enabled=true\n", out);
         fputs("bluetooth.profile.avrcp.target.enabled=true\n", out);
+        /* Enable AIDL Codec2 HAL selection so MediaCodecList discovers our Venus V4L2 IComponentStore/default */
+        fputs("media.c2.hal.selection=aidl\n", out);
         fputs("bluetooth.profile.hfp.ag.enabled=true\n", out);
         fputs("bluetooth.profile.hid.host.enabled=true\n", out);
         fputs("bluetooth.profile.hid.device.enabled=true\n", out);
@@ -1011,6 +1037,7 @@ static bool write_permissive_ld_config(const char *path, const char *label) {
         "dir.system = /system/apex\n"
         "dir.system = /apex\n"
         "dir.system = /data\n"
+        "dir.system = /mnt/vendor/sailfish_bin\n"
         "dir.system_ext = /system_ext/bin\n"
         "dir.product = /product/bin\n\n"
     );
@@ -1519,6 +1546,16 @@ static void stage_oem_modem_firmware(void) {
             }
         }
         closedir(rd);
+    }
+
+    /* Stage venus.mbn from vendor_a and bind qcom-venus */
+    if (access("/mnt/vendor_a/firmware/venus.mbn", R_OK) == 0) {
+        unlink("/tools/firmware/venus.mbn");
+        symlink("/mnt/vendor_a/firmware/venus.mbn", "/tools/firmware/venus.mbn");
+        unlink("/lib/firmware/venus.mbn");
+        symlink("/mnt/vendor_a/firmware/venus.mbn", "/lib/firmware/venus.mbn");
+        if (access("/sys/bus/platform/drivers/qcom-venus/c00000.video-codec", F_OK) != 0)
+            write_str("/sys/bus/platform/drivers/qcom-venus/bind", "c00000.video-codec\n");
     }
 
     if (kfd >= 0) {
@@ -2318,6 +2355,12 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    user root\n"
         "    group system\n"
         "\n"
+        "service sailfish_codec2_aidl /mnt/vendor/sailfish_bin/android.hardware.media.c2-service.sailfish\n"
+        "    interface aidl android.hardware.media.c2.IComponentStore/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group mediacodec graphics drmrpc system\n"
+        "\n"
         "service sailfish_lights_aidl /system/bin/android.hardware.light-service.sailfish\n"
         "    interface aidl android.hardware.light.ILights/default\n"
         "    class hal\n"
@@ -2360,12 +2403,12 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    user root\n"
         "    group bluetooth net_bt_admin system\n"
         "\n"
-        "service sailfish_rmtfs /system/bin/sailfish_rmtfs\n"
+        "service sailfish_rmtfs /mnt/vendor/sailfish_bin/sailfish_rmtfs\n"
         "    class core\n"
         "    user root\n"
         "    group root\n"
         "\n"
-        "service sailfish_radio_hal /system/bin/sailfish_radio_hal\n"
+        "service sailfish_radio_hal /mnt/vendor/sailfish_bin/sailfish_radio_hal\n"
         "    interface aidl android.hardware.radio.config.IRadioConfig/default\n"
         "    interface aidl android.hardware.radio.modem.IRadioModem/slot1\n"
         "    interface aidl android.hardware.radio.sim.IRadioSim/slot1\n"
@@ -2893,6 +2936,66 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
+    /* Automated: Overlay media_codecs.xml (codec2_hal binary is staged in /mnt/vendor/sailfish_bin tmpfs) */
+    if (access("/tools/codec2_hal", F_OK) == 0) {
+        umount_all("/mnt/system_a/system/bin/android.hardware.media.c2-service.sailfish");
+        unlink("/mnt/system_a/system/bin/android.hardware.media.c2-service.sailfish");
+        static const char media_codecs_xml[] =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<MediaCodecs>\n"
+            "    <Decoders>\n"
+            "        <MediaCodec name=\"c2.qcom.avc.decoder\" type=\"video/avc\" rank=\"16\">\n"
+            "            <Alias name=\"OMX.qcom.video.decoder.avc\" />\n"
+            "            <Limit name=\"size\" min=\"64x64\" max=\"4096x2160\" />\n"
+            "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+            "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+            "            <Limit name=\"frame-rate\" range=\"1-60\" />\n"
+            "            <Limit name=\"bitrate\" range=\"1-100000000\" />\n"
+            "            <Limit name=\"concurrent-instances\" max=\"8\" />\n"
+            "            <Feature name=\"adaptive-playback\" />\n"
+            "        </MediaCodec>\n"
+            "        <MediaCodec name=\"c2.qcom.hevc.decoder\" type=\"video/hevc\" rank=\"16\">\n"
+            "            <Alias name=\"OMX.qcom.video.decoder.hevc\" />\n"
+            "            <Limit name=\"size\" min=\"64x64\" max=\"4096x2160\" />\n"
+            "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+            "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+            "            <Limit name=\"frame-rate\" range=\"1-60\" />\n"
+            "            <Limit name=\"bitrate\" range=\"1-100000000\" />\n"
+            "            <Limit name=\"concurrent-instances\" max=\"8\" />\n"
+            "            <Feature name=\"adaptive-playback\" />\n"
+            "        </MediaCodec>\n"
+            "        <MediaCodec name=\"c2.qcom.vp9.decoder\" type=\"video/x-vnd.on2.vp9\" rank=\"16\">\n"
+            "            <Alias name=\"OMX.qcom.video.decoder.vp9\" />\n"
+            "            <Limit name=\"size\" min=\"64x64\" max=\"1920x1920\" />\n"
+            "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+            "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+            "            <Limit name=\"frame-rate\" range=\"1-60\" />\n"
+            "            <Limit name=\"bitrate\" range=\"1-60000000\" />\n"
+            "            <Limit name=\"concurrent-instances\" max=\"8\" />\n"
+            "            <Feature name=\"adaptive-playback\" />\n"
+            "        </MediaCodec>\n"
+            "        <MediaCodec name=\"c2.qcom.vp8.decoder\" type=\"video/x-vnd.on2.vp8\" rank=\"16\">\n"
+            "            <Alias name=\"OMX.qcom.video.decoder.vp8\" />\n"
+            "            <Limit name=\"size\" min=\"64x64\" max=\"1920x1080\" />\n"
+            "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+            "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+            "            <Limit name=\"frame-rate\" range=\"1-60\" />\n"
+            "            <Limit name=\"bitrate\" range=\"1-40000000\" />\n"
+            "            <Limit name=\"concurrent-instances\" max=\"8\" />\n"
+            "            <Feature name=\"adaptive-playback\" />\n"
+            "        </MediaCodec>\n"
+            "    </Decoders>\n"
+            "</MediaCodecs>\n";
+        unlink("/tmp/sailfish_media_codecs.xml");
+        write_file_str("/tmp/sailfish_media_codecs.xml", media_codecs_xml);
+        chmod("/tmp/sailfish_media_codecs.xml", 0644);
+        set_selinux_label("/tmp/sailfish_media_codecs.xml", "u:object_r:vendor_configs_file:s0");
+        if (bind_mount_clean("/tmp/sailfish_media_codecs.xml", "/mnt/system_a/vendor/etc/media_codecs.xml") == 0) {
+            set_selinux_label("/mnt/system_a/vendor/etc/media_codecs.xml", "u:object_r:vendor_configs_file:s0");
+            usb_write("[+] Automated: Overlaid /vendor/etc/media_codecs.xml (c2.qcom Venus decoders)\n");
+        }
+    }
+
     /* Automated: Install AIDL Bluetooth HAL (IBluetoothHci/default over Linux hci0 HCI_CHANNEL_USER) */
     if (access("/tools/bluetooth_hal", F_OK) == 0) {
         const char *bt_dst = "/mnt/system_a/system/bin/android.hardware.bluetooth-service.sailfish";
@@ -2915,70 +3018,13 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
-    /* Automated: Install QRTR RMTFS daemon for MPSS modem EFS storage */
-    if (access("/tools/sailfish_rmtfs", F_OK) == 0) {
-        const char *rmt_dst = "/mnt/system_a/system/bin/sailfish_rmtfs";
-        const char *rmt_label = "u:object_r:system_file:s0";
-        umount_all(rmt_dst);
-        unlink(rmt_dst);
-        if (copy_file("/tools/sailfish_rmtfs", rmt_dst)) {
-            chmod(rmt_dst, 0755);
-            set_selinux_label(rmt_dst, rmt_label);
-            usb_write("[+] Automated: Installed /system/bin/sailfish_rmtfs\n");
-        } else if (copy_file("/tools/sailfish_rmtfs", "/tmp/sailfish_rmtfs")) {
-            chmod("/tmp/sailfish_rmtfs", 0755);
-            set_selinux_label("/tmp/sailfish_rmtfs", rmt_label);
-            int rfd = open(rmt_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
-            if (rfd >= 0) close(rfd);
-            if (bind_mount_clean("/tmp/sailfish_rmtfs", rmt_dst) == 0) {
-                set_selinux_label(rmt_dst, rmt_label);
-                usb_write("[+] Automated: Bind-mounted /system/bin/sailfish_rmtfs\n");
-            }
-        }
-    }
-
-    /* Automated: Install QMI live probe CLI (/system/bin/sailfish_qmi_test) */
-    if (access("/tools/sailfish_qmi_test", F_OK) == 0) {
-        const char *qt_dst = "/mnt/system_a/system/bin/sailfish_qmi_test";
-        const char *qt_label = "u:object_r:system_file:s0";
-        umount_all(qt_dst);
-        unlink(qt_dst);
-        if (copy_file("/tools/sailfish_qmi_test", qt_dst)) {
-            chmod(qt_dst, 0755);
-            set_selinux_label(qt_dst, qt_label);
-        } else if (copy_file("/tools/sailfish_qmi_test", "/tmp/sailfish_qmi_test")) {
-            chmod("/tmp/sailfish_qmi_test", 0755);
-            set_selinux_label("/tmp/sailfish_qmi_test", qt_label);
-            int qfd = open(qt_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
-            if (qfd >= 0) close(qfd);
-            if (bind_mount_clean("/tmp/sailfish_qmi_test", qt_dst) == 0) {
-                set_selinux_label(qt_dst, qt_label);
-                usb_write("[+] Automated: Bind-mounted /system/bin/sailfish_qmi_test\n");
-            }
-        }
-    }
-
-    /* Automated: Install AIDL Radio HAL (/system/bin/sailfish_radio_hal) */
-    if (access("/tools/sailfish_radio_hal", F_OK) == 0) {
-        const char *rh_dst = "/mnt/system_a/system/bin/sailfish_radio_hal";
-        const char *rh_label = "u:object_r:system_file:s0";
-        umount_all(rh_dst);
-        unlink(rh_dst);
-        if (copy_file("/tools/sailfish_radio_hal", rh_dst)) {
-            chmod(rh_dst, 0755);
-            set_selinux_label(rh_dst, rh_label);
-            usb_write("[+] Automated: Installed /system/bin/sailfish_radio_hal\n");
-        } else if (copy_file("/tools/sailfish_radio_hal", "/tmp/sailfish_radio_hal")) {
-            chmod("/tmp/sailfish_radio_hal", 0755);
-            set_selinux_label("/tmp/sailfish_radio_hal", rh_label);
-            int rfd = open(rh_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
-            if (rfd >= 0) close(rfd);
-            if (bind_mount_clean("/tmp/sailfish_radio_hal", rh_dst) == 0) {
-                set_selinux_label(rh_dst, rh_label);
-                usb_write("[+] Automated: Bind-mounted /system/bin/sailfish_radio_hal\n");
-            }
-        }
-    }
+    /* Reclaim /system/bin space from old copies; these are staged in /mnt/vendor/sailfish_bin tmpfs */
+    umount_all("/mnt/system_a/system/bin/sailfish_rmtfs");
+    unlink("/mnt/system_a/system/bin/sailfish_rmtfs");
+    umount_all("/mnt/system_a/system/bin/sailfish_qmi_test");
+    unlink("/mnt/system_a/system/bin/sailfish_qmi_test");
+    umount_all("/mnt/system_a/system/bin/sailfish_radio_hal");
+    unlink("/mnt/system_a/system/bin/sailfish_radio_hal");
 
     /* Automated: Inject VINTF manifest fragments (graphics + AIDL Power/Sensors/Bluetooth/Radio HALs) */
     if (access("/tools/android.hardware.graphics.xml", F_OK) == 0 ||
@@ -3167,6 +3213,11 @@ static bool prepare_android_rootfs(bool for_shell) {
             "            <instance>default</instance>\n"
             "        </interface>\n"
             "        <fqname>@1.0::IDevice/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.media.c2</name>\n"
+            "        <version>3</version>\n"
+            "        <fqname>IComponentStore/default</fqname>\n"
             "    </hal>\n"
             "    <sepolicy>\n"
             "        <version>29.0</version>\n"
@@ -3643,15 +3694,9 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
                     "        /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
                     "    fi\n"
-                    "    if ! pgrep -f android.hardware.sensors-service.sailfish >/dev/null 2>&1; then\n"
-                    "        /system/bin/android.hardware.sensors-service.sailfish >/dev/null 2>&1 &\n"
-                    "    fi\n"
                     "    while true; do\n"
                     "        if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
                     "            /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
-                    "        fi\n"
-                    "        if ! pgrep -f android.hardware.sensors-service.sailfish >/dev/null 2>&1; then\n"
-                    "            /system/bin/android.hardware.sensors-service.sailfish >/dev/null 2>&1 &\n"
                     "        fi\n"
                     "        boot_done=\"$(getprop sys.boot_completed)\"\n"
                     "        if [ \"$boot_done\" != \"1\" ]; then\n"
@@ -3750,6 +3795,25 @@ static bool prepare_android_rootfs(bool for_shell) {
     if (mount("/dev/sda25", "/mnt/system_a/mnt/vendor/modem_fw", "vfat", MS_RDONLY, NULL) != 0)
         mount("/dev/sda26", "/mnt/system_a/mnt/vendor/modem_fw", "vfat", MS_RDONLY, NULL);
     set_selinux_label("/mnt/system_a/mnt/vendor/modem_fw", "u:object_r:firmware_file:s0");
+
+    /* Stage Sailfish HAL binaries on writable /mnt tmpfs so full/RO /system never drops them */
+    mkdir("/mnt/system_a/mnt/vendor/sailfish_bin", 0755);
+    set_selinux_label("/mnt/system_a/mnt/vendor/sailfish_bin", "u:object_r:system_file:s0");
+    {
+        const struct { const char *src; const char *dst; } sf_bins[] = {
+            { "/tools/codec2_hal",         "/mnt/system_a/mnt/vendor/sailfish_bin/android.hardware.media.c2-service.sailfish" },
+            { "/tools/sailfish_rmtfs",     "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_rmtfs" },
+            { "/tools/sailfish_qmi_test",  "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_qmi_test" },
+            { "/tools/sailfish_radio_hal", "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_radio_hal" },
+        };
+        for (size_t i = 0; i < sizeof(sf_bins) / sizeof(sf_bins[0]); i++) {
+            if (access(sf_bins[i].src, F_OK) == 0 && copy_file(sf_bins[i].src, sf_bins[i].dst)) {
+                chmod(sf_bins[i].dst, 0755);
+                set_selinux_label(sf_bins[i].dst, "u:object_r:system_file:s0");
+            }
+        }
+        usb_write("[+] Automated: Staged codec2/rmtfs/radio HALs in /mnt/vendor/sailfish_bin\n");
+    }
 
     mkdir("/mnt/system_a/vendor/firmware_mnt", 0755);
     if (mount("/dev/sda25", "/mnt/system_a/vendor/firmware_mnt", "vfat", MS_RDONLY, NULL) != 0 &&

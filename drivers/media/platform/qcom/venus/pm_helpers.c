@@ -366,10 +366,15 @@ static int vdec_power_v3(struct device *dev, int on)
 
 	vcodec_control_v3(core, VIDC_SESSION_TYPE_DEC, true);
 
-	if (on == POWER_ON)
+	if (on == POWER_ON) {
 		ret = vcodec_clks_enable(core, core->vcodec0_clks);
-	else
+		if (!ret && core->vcodec1_clks[0])
+			vcodec_clks_enable(core, core->vcodec1_clks);
+	} else {
+		if (core->vcodec1_clks[0])
+			vcodec_clks_disable(core, core->vcodec1_clks);
 		vcodec_clks_disable(core, core->vcodec0_clks);
+	}
 
 	vcodec_control_v3(core, VIDC_SESSION_TYPE_DEC, false);
 
@@ -391,10 +396,15 @@ static int venc_power_v3(struct device *dev, int on)
 
 	vcodec_control_v3(core, VIDC_SESSION_TYPE_ENC, true);
 
-	if (on == POWER_ON)
+	if (on == POWER_ON) {
 		ret = vcodec_clks_enable(core, core->vcodec1_clks);
-	else
+		if (!ret && core->vcodec0_clks[0])
+			vcodec_clks_enable(core, core->vcodec0_clks);
+	} else {
+		if (core->vcodec0_clks[0])
+			vcodec_clks_disable(core, core->vcodec0_clks);
 		vcodec_clks_disable(core, core->vcodec1_clks);
+	}
 
 	vcodec_control_v3(core, VIDC_SESSION_TYPE_ENC, false);
 

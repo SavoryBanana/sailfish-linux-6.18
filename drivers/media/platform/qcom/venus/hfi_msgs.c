@@ -212,9 +212,11 @@ event_session_error(struct venus_core *core, struct venus_inst *inst,
 		inst->error = HFI_ERR_NONE;
 		break;
 	default:
-		dev_err(dev, "session error: event id:%x (%x), session id:%x\n",
+		dev_err(dev, "session error: event id:%x (%x), session id:%x in=%x+%x out=%x+%x\n",
 			pkt->event_data1, pkt->event_data2,
-			pkt->shdr.session_id);
+			pkt->shdr.session_id,
+			inst->last_in_addr, inst->last_in_size,
+			inst->last_out_addr, inst->last_out_size);
 
 		inst->error = pkt->event_data1;
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
