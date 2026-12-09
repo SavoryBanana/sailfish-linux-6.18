@@ -6,9 +6,9 @@ Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree
 
 | Component | Implementation | Status |
 | :--- | :--- | :--- |
-| **CPU & Scheduler** | Kryo 4-core (1.59 / 1.90 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | **Working** |
+| **CPU & Scheduler** | Kryo 4-core (1.59 / 2.15 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | **Working** |
 | **Power & Deep Sleep** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, `CONFIG_PM_WAKELOCKS` & `PM_AUTOSLEEP` | **Working** |
-| **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (`FD_MESA_DEBUG=noubwc`), native Gralloc5/IMapper5 (128-byte YUV stride & 64 KiB `UCHE` guard) | **Working** |
+| **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (UBWC enabled), native Gralloc5/IMapper5 (128-byte YUV stride & 64 KiB `UCHE` guard) | **Working** |
 | **Hardware Video Decode** | Qualcomm Venus v3 (`qcom-venus`, TrustZone PAS + SMMU), native AIDL V3 Codec2 HAL (`codec2_hal`) with zero-copy `V4L2_MEMORY_DMABUF` (1080p60 VP9 & 1080p50 H.264 verified) + 32-bit `ion_compat` for `mediaserver32` | **Working** |
 | **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, hardware TE tearcheck, native AIDL Composer3 with 6-plane Hybrid/NV12 HW overlays & DRM VBLANK VSYNC | **Working** |
 | **Touchscreen** | Synaptics S3708AR (`rmi4_i2c`), multi-touch & pressure | **Working** |
