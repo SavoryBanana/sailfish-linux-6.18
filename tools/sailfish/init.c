@@ -600,10 +600,21 @@ static void overlay_prop_file(const char *src, const char *tmp, const char *fall
         fputs("ro.bluetooth.a2dp_offload.supported=false\n", out);
         fputs("persist.bluetooth.a2dp_offload.disabled=true\n", out);
         fputs("ro.lockscreen.disable.default=false\n", out);
-        fputs("debug.hwui.use_buffer_age=false\n", out);
-        fputs("debug.hwui.use_partial_updates=false\n", out);
+        fputs("debug.hwui.use_buffer_age=true\n", out);
+        fputs("debug.hwui.use_partial_updates=true\n", out);
         fputs("ro.surface_flinger.has_wide_color_display=false\n", out);
         fputs("ro.surface_flinger.has_HDR_display=false\n", out);
+        /* Triple-buffered SurfaceFlinger + tuned 60 Hz VSYNC work durations for snappy swipes */
+        fputs("ro.surface_flinger.max_frame_buffer_acquired_buffers=3\n", out);
+        fputs("ro.sf.blurs_are_expensive=0\n", out);
+        fputs("debug.sf.use_phase_offsets_as_durations=1\n", out);
+        fputs("debug.sf.late.sf.duration=10500000\n", out);
+        fputs("debug.sf.late.app.duration=16600000\n", out);
+        fputs("debug.sf.early.sf.duration=13500000\n", out);
+        fputs("debug.sf.early.app.duration=16600000\n", out);
+        fputs("debug.sf.earlyGl.sf.duration=13500000\n", out);
+        fputs("debug.sf.earlyGl.app.duration=16600000\n", out);
+        fputs("debug.sf.enable_gl_backpressure=1\n", out);
     }
     fclose(in);
     fclose(out);

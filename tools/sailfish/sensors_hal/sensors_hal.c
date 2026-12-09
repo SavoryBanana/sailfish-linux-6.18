@@ -556,7 +556,7 @@ static int nanohub_xfer_locked(uint32_t reason, const uint8_t *payload, uint8_t 
     uint8_t poll_rx[320];
     memset(poll_tx, 0xff, sizeof(poll_tx));
     int rc = -1;
-    for (int t = 0; t < 10; t++) {
+    for (int t = 0; t < 4; t++) {
         usleep(1500);
         memset(poll_rx, 0xff, sizeof(poll_rx));
         struct spi_ioc_transfer xfer2 = {
@@ -844,6 +844,7 @@ static void *nanohub_worker_fn(void *arg) {
     pthread_mutex_unlock(&g_spi_lock);
 
     int spi_fail_streak = 0;
+    int hard_reset_fails = 0;
     int empty_cont_streak = 0;
     bool soft_retried = false;
 
@@ -852,7 +853,7 @@ static void *nanohub_worker_fn(void *arg) {
             spi_fail_streak = 0;
             empty_cont_streak = 0;
             soft_retried = false;
-            usleep(50000);
+            usleep(100000);
             continue;
         }
         pthread_mutex_lock(&g_spi_lock);
@@ -870,18 +871,23 @@ static void *nanohub_worker_fn(void *arg) {
 
         if (got_any > 0) {
             spi_fail_streak = 0;
+            hard_reset_fails = 0;
             empty_cont_streak = 0;
             soft_retried = false;
         } else if (last_n < 0) {
             spi_fail_streak++;
-            if (spi_fail_streak >= 15) {
+            if (spi_fail_streak >= 5) {
                 spi_fail_streak = 0;
                 empty_cont_streak = 0;
                 soft_retried = false;
-                nanohub_recover_locked(true);
+                if (hard_reset_fails < 3) {
+                    hard_reset_fails++;
+                    nanohub_recover_locked(true);
+                }
             }
         } else {
             spi_fail_streak = 0;
+            hard_reset_fails = 0;
             if (any_continuous_enabled()) {
                 empty_cont_streak++;
                 if (empty_cont_streak >= 250) {
@@ -895,7 +901,14 @@ static void *nanohub_worker_fn(void *arg) {
             }
         }
         pthread_mutex_unlock(&g_spi_lock);
-        usleep(got_any ? 5000 : 10000);
+        if (hard_reset_fails >= 3)
+            usleep(5000000); /* 5s backoff when Nanohub is dead: 0 SPI IRQ storm */
+        else if (last_n < 0)
+            usleep(200000);  /* 200ms backoff during transient SPI errors */
+        else if (got_any)
+            usleep(5000);
+        else
+            usleep(any_continuous_enabled() ? 15000 : 50000);
     }
     return NULL;
 }

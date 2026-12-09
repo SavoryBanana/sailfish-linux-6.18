@@ -265,12 +265,13 @@ static void discover_sysfs_nodes(void) {
     write_sysfs_str("/dev/cpuctl/foreground/cpu.uclamp.latency_sensitive", "1\n");
     write_sysfs_str("/dev/cpuctl/system/cpu.uclamp.latency_sensitive", "1\n");
 
-    /* Cap background tasks to little cores and lower uclamp.max so GApps/bg
-     * jobs don't contend with foreground UI on the 2 big Kryo cores. */
+    /* Cap background tasks to little cores so bg jobs don't contend with
+     * foreground UI on the 2 big Kryo cores. Keep system-background on 0-3
+     * (uncapped) because AOSP GSI places surfaceflinger & composer HAL there. */
     write_sysfs_str("/dev/cpuctl/background/cpu.uclamp.max", "45\n");
-    write_sysfs_str("/dev/cpuctl/system-background/cpu.uclamp.max", "55\n");
+    write_sysfs_str("/dev/cpuctl/system-background/cpu.uclamp.max", "max\n");
     write_sysfs_str("/dev/cpuset/background/cpus", "0-1\n");
-    write_sysfs_str("/dev/cpuset/system-background/cpus", "0-1\n");
+    write_sysfs_str("/dev/cpuset/system-background/cpus", "0-3\n");
     write_sysfs_str("/dev/cpuset/restricted/cpus", "0-1\n");
     write_sysfs_str("/dev/cpuset/foreground/cpus", "0-3\n");
     write_sysfs_str("/dev/cpuset/top-app/cpus", "0-3\n");
@@ -298,18 +299,18 @@ static void apply_profile_locked(int profile) {
         fg_uclamp_min = "70\n";
         break;
     case PROFILE_EXPENSIVE:
-        /* Rely on uclamp.min rather than pinning CPU scaling_min_freq so idle
-         * cores still drop cleanly to 307 MHz when blurs are static. */
-        gpu_min = "401800000\n";
-        uclamp_min = "55\n";
-        fg_uclamp_min = "45\n";
+        p0_min = "1036800\n";
+        p2_min = "1555200\n";
+        gpu_min = "560000000\n";
+        uclamp_min = "75\n";
+        fg_uclamp_min = "60\n";
         break;
     case PROFILE_INTERACTION:
-        /* Let uclamp.min drive schedutil up on active UI threads without
-         * pinning idle CPUs at high scaling_min_freq. */
-        gpu_min = "401800000\n";
-        uclamp_min = "55\n";
-        fg_uclamp_min = "45\n";
+        p0_min = "1036800\n";
+        p2_min = "1401600\n";
+        gpu_min = "510000000\n";
+        uclamp_min = "75\n";
+        fg_uclamp_min = "60\n";
         break;
     case PROFILE_IDLE:
         uclamp_min = "0\n";
