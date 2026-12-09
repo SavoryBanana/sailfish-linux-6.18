@@ -600,8 +600,8 @@ static void overlay_prop_file(const char *src, const char *tmp, const char *fall
         fputs("ro.bluetooth.a2dp_offload.supported=false\n", out);
         fputs("persist.bluetooth.a2dp_offload.disabled=true\n", out);
         fputs("ro.lockscreen.disable.default=false\n", out);
-        fputs("debug.hwui.use_buffer_age=true\n", out);
-        fputs("debug.hwui.use_partial_updates=true\n", out);
+        fputs("debug.hwui.use_buffer_age=false\n", out);
+        fputs("debug.hwui.use_partial_updates=false\n", out);
         fputs("ro.surface_flinger.has_wide_color_display=false\n", out);
         fputs("ro.surface_flinger.has_HDR_display=false\n", out);
         /* Triple-buffered SurfaceFlinger + tuned 60 Hz VSYNC work durations for snappy swipes */
@@ -2154,8 +2154,11 @@ static bool prepare_android_rootfs(bool for_shell) {
      * automatically executes essential properties and service stops on boot */
     const char *dexopt_props = g_data_persistent ?
         "    setprop dalvik.vm.boot-dex2oat-threads 2\n"
-        "    setprop dalvik.vm.dex2oat-threads 2\n"
-        "    setprop dalvik.vm.background-dex2oat-threads 1\n" :
+        "    setprop dalvik.vm.dex2oat-threads 1\n"
+        "    setprop dalvik.vm.background-dex2oat-threads 1\n"
+        "    setprop dalvik.vm.dex2oat-cpu-set 0,1\n"
+        "    setprop dalvik.vm.background-dex2oat-cpu-set 0,1\n"
+        "    setprop pm.dexopt.install verify\n" :
         "    setprop dalvik.vm.dexopt-flags v=n\n"
         "    setprop dalvik.vm.extra-opts -Xverify:none\n"
         "    setprop pm.dexopt.first-boot skip\n"

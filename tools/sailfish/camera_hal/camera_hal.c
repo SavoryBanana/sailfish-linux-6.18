@@ -175,7 +175,7 @@ static void set_hw_torch_level(int level) {
 }
 
 static void build_characteristics_blob(void) {
-    camera_metadata_t *m = g_meta.allocate(32, 512);
+    camera_metadata_t *m = g_meta.allocate(64, 1024);
     if (!m) return;
 
     uint8_t flash_avail = ACAMERA_FLASH_INFO_AVAILABLE_TRUE;
@@ -186,7 +186,18 @@ static void build_characteristics_blob(void) {
     uint8_t caps = ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE;
     int32_t orient = 90;
     int32_t active_array[4] = { 0, 0, 640, 480 };
+    int32_t pixel_array[2] = { 640, 480 };
+    float phys_size[2] = { 4.8f, 3.6f };
+    float focal_len = 4.0f;
+    float max_digital_zoom = 1.0f;
+    float zoom_ratio_range[2] = { 1.0f, 1.0f };
     int32_t fps_ranges[2] = { 15, 30 };
+    uint8_t ae_modes[1] = { ACAMERA_CONTROL_AE_MODE_ON };
+    uint8_t af_modes[1] = { ACAMERA_CONTROL_AF_MODE_OFF };
+    uint8_t awb_modes[1] = { ACAMERA_CONTROL_AWB_MODE_AUTO };
+    uint8_t effects[1] = { ACAMERA_CONTROL_EFFECT_MODE_OFF };
+    int32_t ae_comp_range[2] = { 0, 0 };
+    int32_t ae_comp_step[2] = { 0, 1 };
     int32_t stream_cfgs[4] = {
         0x22, 640, 480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT
     };
@@ -199,7 +210,18 @@ static void build_characteristics_blob(void) {
     g_meta.add_entry(m, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, &caps, 1);
     g_meta.add_entry(m, ACAMERA_SENSOR_ORIENTATION, &orient, 1);
     g_meta.add_entry(m, ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active_array, 4);
+    g_meta.add_entry(m, ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE, pixel_array, 2);
+    g_meta.add_entry(m, ACAMERA_SENSOR_INFO_PHYSICAL_SIZE, phys_size, 2);
+    g_meta.add_entry(m, ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &focal_len, 1);
+    g_meta.add_entry(m, ACAMERA_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &max_digital_zoom, 1);
+    g_meta.add_entry(m, ACAMERA_CONTROL_ZOOM_RATIO_RANGE, zoom_ratio_range, 2);
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_ranges, 2);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AE_AVAILABLE_MODES, ae_modes, 1);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AF_AVAILABLE_MODES, af_modes, 1);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AWB_AVAILABLE_MODES, awb_modes, 1);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AVAILABLE_EFFECTS, effects, 1);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AE_COMPENSATION_RANGE, ae_comp_range, 2);
+    g_meta.add_entry(m, ACAMERA_CONTROL_AE_COMPENSATION_STEP, ae_comp_step, 1);
     g_meta.add_entry(m, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, stream_cfgs, 4);
     g_meta.sort(m);
 
