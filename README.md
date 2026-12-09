@@ -8,7 +8,8 @@ Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree
 | :--- | :--- | :--- |
 | **CPU & Scheduler** | Kryo 4-core (1.59 / 1.90 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | **Working** |
 | **Power & Deep Sleep** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, `CONFIG_PM_WAKELOCKS` & `PM_AUTOSLEEP` | **Working** |
-| **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (`FD_MESA_DEBUG=noubwc`) | **Working** |
+| **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (`FD_MESA_DEBUG=noubwc`), native Gralloc5/IMapper5 (128-byte YUV stride & 64 KiB `UCHE` guard) | **Working** |
+| **Hardware Video Decode** | Qualcomm Venus v3 (`qcom-venus`, TrustZone PAS + SMMU), native AIDL V3 Codec2 HAL (`codec2_hal`) with zero-copy `V4L2_MEMORY_DMABUF` (1080p60 VP9 & 1080p50 H.264 verified) + 32-bit `ion_compat` for `mediaserver32` | **Working** |
 | **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, hardware TE tearcheck, native AIDL Composer3 with 6-plane Hybrid/NV12 HW overlays & DRM VBLANK VSYNC | **Working** |
 | **Touchscreen** | Synaptics S3708AR (`rmi4_i2c`), multi-touch & pressure | **Working** |
 | **Cellular Data & Voice** | MDM/MSS modem (`qcom_q6v5_mss`), IPAv2 `rmnet_data0` mobile data, `sailfish_q6voice` (ADSP MVM/CVS/CVP) in-call voice audio, native AIDL `IRadio` | **Working** |
@@ -24,8 +25,7 @@ Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree
 
 ### Known Limitations / Remaining
 - **Camera Capture (Rear IMX378 / Front IMX179):** `camera_hal` currently drives the Quick Settings flashlight; full V4L2 `qcom-camss` photo/video capture is not wired yet.
-- **Hardware Video Decode (`qcom-venus`):** Software Codec2 is used (mainline V4L2 Venus requires a `v4l2_codec2` HAL and non-passthrough SMMU domain).
-- **Fingerprint (FPC1020):** Pixel Imprint capacitive sensor is not wired yet (requires TrustZone `qseecom` bridge + `IFingerprint` AIDL HAL).
+- **Fingerprint (FPC1020):** Pixel Imprint capacitive sensor is not wired yet (requires TrustZone `/dev/qseecom` bridge + `fpc1020` driver + `IFingerprint` AIDL HAL).
 
 ## Build & Flash
 
@@ -43,6 +43,7 @@ Builds the static `/init` + initramfs, `sailfish_defconfig` kernel (`LLVM=1`, `C
 To rebuild individual native HALs in `tools/sailfish/<hal>/`:
 ```bash
 ./tools/sailfish/composer_hal/build.sh
+./tools/sailfish/codec2_hal/build.sh
 ./tools/sailfish/power_hal/build.sh
 ./tools/sailfish/audio_hal/build.sh
 ./tools/sailfish/sensors_hal/build.sh
