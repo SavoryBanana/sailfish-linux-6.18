@@ -210,6 +210,44 @@ static void write_file_str(const char *path, const char *val) {
     }
 }
 
+/* Resolve a GPT partition name (e.g. "persist") to /dev/sdXN by scanning
+ * /sys/class/block/<dev>/uevent across all UFS LUNs. Waits up to ~3s for
+ * late-probing LUNs (persist lives on sdd, not sda). */
+static const char *find_partition_by_name(const char *partname, const char *fallback) {
+    static char found[64];
+    for (int tries = 0; tries < 30; tries++) {
+        DIR *d = opendir("/sys/class/block");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strncmp(de->d_name, "sd", 2) != 0) continue;
+                char up[160], line[128];
+                snprintf(up, sizeof(up), "/sys/class/block/%s/uevent", de->d_name);
+                FILE *f = fopen(up, "r");
+                if (!f) continue;
+                bool match = false;
+                while (fgets(line, sizeof(line), f)) {
+                    if (strncmp(line, "PARTNAME=", 9) == 0) {
+                        char *nl = strchr(line, '\n');
+                        if (nl) *nl = '\0';
+                        match = strcmp(line + 9, partname) == 0;
+                        break;
+                    }
+                }
+                fclose(f);
+                if (match) {
+                    snprintf(found, sizeof(found), "/dev/%s", de->d_name);
+                    closedir(d);
+                    return found;
+                }
+            }
+            closedir(d);
+        }
+        usleep(100000);
+    }
+    return fallback;
+}
+
 /* Remove 0-byte regular placeholder files from a lib dir without touching symlinks. */
 static void clean_zero_byte_libs(const char *dir_path) {
     DIR *d = opendir(dir_path);
@@ -3810,18 +3848,28 @@ static bool prepare_android_rootfs(bool for_shell) {
     mount("tmpfs", "/mnt/system_a/metadata", "tmpfs", 0, "mode=0755");
     set_selinux_label("/mnt/system_a/metadata", "u:object_r:metadata_file:s0");
 
-    /* Mount persist (sda3) and modem firmware (sda2) */
+    /* Mount persist (GPT "persist" lives on UFS LUN sdd, NOT sda3) and modem firmware (sda2) */
+    const char *persist_dev = find_partition_by_name("persist", "/dev/sdd3");
     mkdir("/mnt/system_a/mnt", 0755);
     umount2("/mnt/system_a/mnt", MNT_DETACH);
     mount("tmpfs", "/mnt/system_a/mnt", "tmpfs", 0, "mode=0755,uid=0,gid=1000");
     mkdir("/mnt/system_a/mnt/vendor", 0755);
     mkdir("/mnt/system_a/mnt/vendor/persist", 0771);
-    mount("/dev/sda3", "/mnt/system_a/mnt/vendor/persist", "ext4", 0, NULL);
+    if (mount(persist_dev, "/mnt/system_a/mnt/vendor/persist", "ext4",
+              MS_NOSUID | MS_NODEV | MS_NOATIME, NULL) == 0) {
+        char pm[160];
+        snprintf(pm, sizeof(pm), "[+] Automated: Mounted persist %s -> /mnt/vendor/persist\n", persist_dev);
+        usb_write(pm);
+    } else {
+        char pm[160];
+        snprintf(pm, sizeof(pm), "[!] Failed to mount persist %s (errno=%d)\n", persist_dev, errno);
+        usb_write(pm);
+    }
     set_selinux_label("/mnt/system_a/mnt/vendor/persist", "u:object_r:persist_file:s0");
 
-    /* Also mount persist at legacy /persist for stock qseecomd (DrmLibFs / SFS / GPFS) */
+    /* Also expose persist at legacy /persist for stock qseecomd (DrmLibFs / SFS / GPFS) */
     mkdir("/mnt/system_a/persist", 0771);
-    mount("/dev/sda3", "/mnt/system_a/persist", "ext4", 0, NULL);
+    mount("/mnt/system_a/mnt/vendor/persist", "/mnt/system_a/persist", NULL, MS_BIND, NULL);
     set_selinux_label("/mnt/system_a/persist", "u:object_r:persist_file:s0");
     mkdir("/mnt/system_a/persist/data", 0700);
     chown("/mnt/system_a/persist/data", 1000, 1000);
@@ -4017,7 +4065,8 @@ static bool prepare_android_rootfs(bool for_shell) {
         symlink(strcmp(sys_dev, "/dev/sda35") == 0 ? "/dev/sda33" : "/dev/sda35", linkpath);
 
         snprintf(linkpath, sizeof(linkpath), "%s/persist", prefixes[p]);
-        symlink("/dev/sda3", linkpath);
+        unlink(linkpath);
+        symlink(find_partition_by_name("persist", "/dev/sdd3"), linkpath);
 
         snprintf(linkpath, sizeof(linkpath), "%s/modem", prefixes[p]);
         symlink("/dev/sda2", linkpath);

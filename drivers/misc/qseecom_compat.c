@@ -284,7 +284,8 @@ static int qseecom_scm_call_with_listeners(u32 owner, u32 svc, u32 cmd,
 
 	ret = qcom_scm_qseecom_raw_call(owner, svc, cmd, arginfo, args, res);
 	if (ret) {
-		pr_warn("scm(%u,%u,%u) failed ret=%d\n", owner, svc, cmd, ret);
+		pr_warn("scm(%u,%u,%u) failed ret=%d a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n",
+			owner, svc, cmd, ret, args[0], args[1], args[2], args[3]);
 		return ret;
 	}
 
@@ -966,7 +967,11 @@ static long qseecom_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 	switch (cmd) {
 	case QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ: {
-		struct qseecom_qseos_version_req req = { .qseos_version = g_qsee_version };
+		/* Downstream qseecom returns QSEOS_VERSION_14 (0x14), NOT the raw
+		 * QSEE firmware version (0x1001000). libQSEEComAPI's QSEECom_receive_req()
+		 * checks handle->qseos_version == 0x14 before copying the ION shared
+		 * buffer into stack-backed listener buffers (e.g. libdrmfs fs_start 0xa). */
+		struct qseecom_qseos_version_req req = { .qseos_version = 0x14 };
 
 		if (copy_to_user(argp, &req, sizeof(req)))
 			return -EFAULT;
