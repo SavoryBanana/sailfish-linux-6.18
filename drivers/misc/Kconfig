@@ -693,5 +693,20 @@ config SAILFISH_PN551_NFC
 	  Minimal I2C NCI character driver exposing /dev/pn544 for the NXP
 	  PN551 NFC controller on Google Pixel (sailfish).
 
+config QSEECOM_COMPAT
+	tristate "Qualcomm QSEECOM (/dev/qseecom) userspace compatibility driver"
+	depends on QCOM_SCM && QCOM_QSEECOM && DMA_SHARED_BUFFER
+	help
+	  Exposes /dev/qseecom ioctls on top of mainline qcom_scm (QSEE 4.0)
+	  with physically contiguous DMA bounce buffers and listener support.
+
+config SAILFISH_FPC1020_TEE
+	tristate "FPC1020 TrustZone fingerprint GPIO/IRQ driver (sailfish)"
+	depends on GPIOLIB && OF
+	help
+	  Exposes fpc1020_tee sysfs attributes (irq, hw_reset, clk_enable,
+	  wakeup_enable, handle_wakelock) for the TrustZone-backed FPC1020
+	  fingerprint sensor on Google Pixel (sailfish).
+
 source "drivers/misc/rp1/Kconfig"
 endmenu

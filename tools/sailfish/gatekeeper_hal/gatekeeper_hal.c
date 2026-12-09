@@ -119,6 +119,90 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_master_key[32];
 static bool g_key_loaded = false;
 
+/* Legacy Android hardware/gatekeeper.h ABI for /vendor/lib64/hw/gatekeeper.msm8996.so */
+typedef struct __attribute__((packed)) {
+    uint8_t version;
+    uint64_t challenge;
+    uint64_t user_id;
+    uint64_t authenticator_id;
+    uint32_t authenticator_type; /* big-endian */
+    uint64_t timestamp;          /* big-endian */
+    uint8_t hmac[32];
+} legacy_hw_auth_token_t;
+
+_Static_assert(sizeof(legacy_hw_auth_token_t) == 69, "hw_auth_token_t must be 69 bytes");
+
+typedef struct hw_module_methods_gk {
+    int (*open)(const void *module, const char *id, void **device);
+} hw_module_methods_gk_t;
+
+typedef struct hw_module_gk {
+    uint32_t tag;
+    uint16_t module_api_version;
+    uint16_t hal_api_version;
+    const char *id;
+    const char *name;
+    const char *author;
+    hw_module_methods_gk_t *methods;
+    void *dso;
+    uint64_t reserved[32 - 7];
+} hw_module_gk_t;
+
+typedef struct hw_device_gk {
+    uint32_t tag;
+    uint32_t version;
+    void *module;
+    uint64_t reserved[12];
+    int (*close)(struct hw_device_gk *device);
+} hw_device_gk_t;
+
+typedef struct gatekeeper_device {
+    hw_device_gk_t common;
+    int (*enroll)(const struct gatekeeper_device *dev, uint32_t uid,
+                  const uint8_t *current_password_handle, uint32_t current_password_handle_length,
+                  const uint8_t *current_password, uint32_t current_password_length,
+                  const uint8_t *desired_password, uint32_t desired_password_length,
+                  uint8_t **enrolled_password_handle, uint32_t *enrolled_password_handle_length);
+    int (*verify)(const struct gatekeeper_device *dev, uint32_t uid, uint64_t challenge,
+                  const uint8_t *enrolled_password_handle, uint32_t enrolled_password_handle_length,
+                  const uint8_t *provided_password, uint32_t provided_password_length,
+                  uint8_t **auth_token, uint32_t *auth_token_length, bool *request_reenroll);
+    int (*delete_user)(const struct gatekeeper_device *dev, uint32_t uid);
+    int (*delete_all_users)(const struct gatekeeper_device *dev);
+} gatekeeper_device_t;
+
+static gatekeeper_device_t *g_tz_gk = NULL;
+static void kmsg_log(const char *msg);
+
+static void *init_tz_gatekeeper_thread(void *arg) {
+    (void)arg;
+    (void)dlopen("/vendor/lib64/libQSEEComAPI.so", RTLD_NOW | RTLD_GLOBAL);
+    void *lib = dlopen("/vendor/lib64/hw/gatekeeper.msm8996.so", RTLD_NOW);
+    if (!lib) {
+        kmsg_log("<4>sailfish_gatekeeper_hal: gatekeeper.msm8996.so dlopen failed, using software HMAC\n");
+        return NULL;
+    }
+    hw_module_gk_t *hmi = (hw_module_gk_t *)dlsym(lib, "HMI");
+    if (!hmi || !hmi->methods || !hmi->methods->open) {
+        kmsg_log("<4>sailfish_gatekeeper_hal: gatekeeper.msm8996.so missing HMI, using software HMAC\n");
+        return NULL;
+    }
+    void *dev = NULL;
+    int rc = hmi->methods->open(hmi, "gatekeeper", &dev);
+    if (rc == 0 && dev) {
+        pthread_mutex_lock(&g_lock);
+        g_tz_gk = (gatekeeper_device_t *)dev;
+        pthread_mutex_unlock(&g_lock);
+        kmsg_log("<6>sailfish_gatekeeper_hal: TrustZone gatekeeper.msm8996.so active\n");
+    } else {
+        char buf[128];
+        snprintf(buf, sizeof(buf),
+                 "<4>sailfish_gatekeeper_hal: gatekeeper.msm8996.so open rc=%d, using software HMAC\n", rc);
+        kmsg_log(buf);
+    }
+    return NULL;
+}
+
 static void kmsg_log(const char *msg) {
     int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -398,6 +482,40 @@ static int32_t gk_on_transact(AIBinder *binder, uint32_t code,
             return write_enroll_response(out, GK_ERROR_GENERAL_FAILURE, 0, 0, NULL, 0);
         }
 
+        /* Prefer real TrustZone gatekeeper.msm8996.so so HATs match Keymaster/FPC */
+        if (g_tz_gk && g_tz_gk->enroll) {
+            bool cur_is_hw = (cur_handle.len == (int32_t)sizeof(gk_password_handle_t) &&
+                              cur_handle.data &&
+                              ((const gk_password_handle_t *)cur_handle.data)->hardware_backed != 0);
+            uint8_t *tz_out = NULL;
+            uint32_t tz_out_len = 0;
+            pthread_mutex_lock(&g_lock);
+            int tret = g_tz_gk->enroll(
+                g_tz_gk, (uint32_t)uid,
+                cur_is_hw ? cur_handle.data : NULL, cur_is_hw ? (uint32_t)cur_handle.len : 0,
+                cur_is_hw ? cur_pw.data : NULL, cur_is_hw ? (uint32_t)cur_pw.len : 0,
+                desired_pw.data, (uint32_t)desired_pw.len,
+                &tz_out, &tz_out_len);
+            pthread_mutex_unlock(&g_lock);
+            if (tret == 0 && tz_out && tz_out_len >= sizeof(gk_password_handle_t)) {
+                uint64_t tz_sid = ((const gk_password_handle_t *)tz_out)->user_id;
+                byte_buf_free(&cur_handle);
+                byte_buf_free(&cur_pw);
+                byte_buf_free(&desired_pw);
+                rc = write_enroll_response(out, GK_STATUS_OK, 0, (int64_t)tz_sid,
+                                           tz_out, (int32_t)tz_out_len);
+                free(tz_out);
+                return rc;
+            }
+            if (tz_out) free(tz_out);
+            if (tret > 0) {
+                byte_buf_free(&cur_handle);
+                byte_buf_free(&cur_pw);
+                byte_buf_free(&desired_pw);
+                return write_enroll_response(out, GK_ERROR_RETRY_TIMEOUT, tret, 0, NULL, 0);
+            }
+        }
+
         pthread_mutex_lock(&g_lock);
         uint64_t sid = 0;
         bool ok = true;
@@ -457,6 +575,39 @@ static int32_t gk_on_transact(AIBinder *binder, uint32_t code,
             return write_verify_response(out, GK_ERROR_GENERAL_FAILURE, 0, 0, 0, 0, NULL, false);
         }
 
+        /* Prefer real TrustZone gatekeeper.msm8996.so for hardware-backed handles */
+        if (g_tz_gk && g_tz_gk->verify &&
+            enrolled_handle.len >= (int32_t)sizeof(gk_password_handle_t) &&
+            enrolled_handle.data &&
+            ((const gk_password_handle_t *)enrolled_handle.data)->hardware_backed != 0) {
+            uint8_t *hat_raw = NULL;
+            uint32_t hat_len = 0;
+            bool reenroll = false;
+            pthread_mutex_lock(&g_lock);
+            int tret = g_tz_gk->verify(
+                g_tz_gk, (uint32_t)uid, (uint64_t)challenge,
+                enrolled_handle.data, (uint32_t)enrolled_handle.len,
+                provided_pw.data, (uint32_t)provided_pw.len,
+                &hat_raw, &hat_len, &reenroll);
+            pthread_mutex_unlock(&g_lock);
+            byte_buf_free(&enrolled_handle);
+            byte_buf_free(&provided_pw);
+            if (tret == 0 && hat_raw && hat_len == sizeof(legacy_hw_auth_token_t)) {
+                const legacy_hw_auth_token_t *hat = (const legacy_hw_auth_token_t *)hat_raw;
+                uint64_t ts_ms = __builtin_bswap64(hat->timestamp);
+                (void)reenroll;
+                rc = write_verify_response(out, GK_STATUS_OK,
+                                           0, (int64_t)hat->challenge, hat->user_id,
+                                           ts_ms, hat->hmac, true);
+                free(hat_raw);
+                return rc;
+            }
+            if (hat_raw) free(hat_raw);
+            if (tret > 0)
+                return write_verify_response(out, GK_ERROR_RETRY_TIMEOUT, tret, 0, 0, 0, NULL, false);
+            return write_verify_response(out, GK_ERROR_GENERAL_FAILURE, 0, 0, 0, 0, NULL, false);
+        }
+
         pthread_mutex_lock(&g_lock);
         uint64_t sid = 0;
         bool ok = verify_handle_locked(uid, &enrolled_handle, &provided_pw, &sid);
@@ -474,7 +625,8 @@ static int32_t gk_on_transact(AIBinder *binder, uint32_t code,
         if (!ok)
             return write_verify_response(out, GK_ERROR_GENERAL_FAILURE, 0, 0, 0, 0, NULL, false);
 
-        rc = write_verify_response(out, GK_STATUS_OK, 0, challenge, sid, ts_ms, mac, true);
+        rc = write_verify_response(out, GK_STATUS_OK,
+                                   0, challenge, sid, ts_ms, mac, true);
         memset(mac, 0, sizeof(mac));
         return rc;
     }
@@ -557,10 +709,15 @@ int main(void) {
         usleep(250000);
     }
 
-    kmsg_log("<6>sailfish_gatekeeper_hal: registered IGatekeeper/default (persistent software HMAC)\n");
+    kmsg_log("<6>sailfish_gatekeeper_hal: registered IGatekeeper/default\n");
 
     g_ndk.setThreadPoolMaxThreadCount(2);
     g_ndk.startThreadPool();
+
+    pthread_t tz_tid;
+    if (pthread_create(&tz_tid, NULL, init_tz_gatekeeper_thread, NULL) == 0)
+        pthread_detach(tz_tid);
+
     g_ndk.joinThreadPool();
 
     for (;;) pause();

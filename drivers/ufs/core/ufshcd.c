@@ -9487,10 +9487,103 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/* Legacy Android/Qualcomm UFS_IOCTL_QUERY (0x5388) compatibility for librpmb.so */
+#define UFS_IOCTL_QUERY 0x5388
+
+struct ufs_ioctl_query_data {
+	__u32 opcode;
+	__u8 idn;
+	__u16 buf_size;
+	__u8 buffer[];
+};
+
+static int ufshcd_ioctl(struct scsi_device *dev, unsigned int cmd, void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(dev->host);
+	struct ufs_ioctl_query_data qdata;
+	u8 *desc_buf = NULL;
+	u8 index = 0;
+	int err = 0;
+
+	if (cmd != UFS_IOCTL_QUERY)
+		return -ENOIOCTLCMD;
+	if (!buffer)
+		return -EINVAL;
+	if (copy_from_user(&qdata, buffer, sizeof(qdata)))
+		return -EFAULT;
+
+	ufshcd_rpm_get_sync(hba);
+
+	switch (qdata.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC: {
+		int len = min_t(int, qdata.buf_size, QUERY_DESC_MAX_SIZE);
+
+		if (len <= 0) {
+			err = -EINVAL;
+			break;
+		}
+		if (qdata.idn == QUERY_DESC_IDN_UNIT)
+			index = ufshcd_scsi_to_upiu_lun(dev->lun);
+		desc_buf = kzalloc(QUERY_DESC_MAX_SIZE, GFP_KERNEL);
+		if (!desc_buf) {
+			err = -ENOMEM;
+			break;
+		}
+		err = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+						    qdata.idn, index, 0, desc_buf, &len);
+		if (!err) {
+			qdata.buf_size = (u16)len;
+			if (copy_to_user(buffer, &qdata, sizeof(qdata)) ||
+			    copy_to_user((u8 __user *)buffer + sizeof(qdata), desc_buf, len))
+				err = -EFAULT;
+		}
+		kfree(desc_buf);
+		break;
+	}
+	case UPIU_QUERY_OPCODE_READ_ATTR: {
+		u32 attr = 0;
+		__be32 be_attr;
+
+		index = ufshcd_scsi_to_upiu_lun(dev->lun);
+		err = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+					      qdata.idn, index, 0, &attr);
+		if (!err) {
+			be_attr = cpu_to_be32(attr);
+			if (qdata.buf_size >= sizeof(be_attr)) {
+				if (copy_to_user((u8 __user *)buffer + sizeof(qdata),
+						 &be_attr, sizeof(be_attr)))
+					err = -EFAULT;
+			}
+		}
+		break;
+	}
+	case UPIU_QUERY_OPCODE_READ_FLAG: {
+		bool flag = false;
+		u8 fval;
+
+		err = ufshcd_query_flag_retry(hba, UPIU_QUERY_OPCODE_READ_FLAG,
+					      qdata.idn, 0, &flag);
+		if (!err && qdata.buf_size >= 1) {
+			fval = flag ? 1 : 0;
+			if (copy_to_user((u8 __user *)buffer + sizeof(qdata), &fval, 1))
+				err = -EFAULT;
+		}
+		break;
+	}
+	default:
+		err = -EINVAL;
+		break;
+	}
+
+	ufshcd_rpm_put_sync(hba);
+	return err;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
 	.proc_name		= UFSHCD,
+	.ioctl			= ufshcd_ioctl,
 	.map_queues		= ufshcd_map_queues,
 	.queuecommand		= ufshcd_queuecommand,
 	.mq_poll		= ufshcd_poll,

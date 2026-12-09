@@ -21,11 +21,11 @@ Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree
 | **Haptics** | PMI8994 SPMI LRA (`qcom-spmi-haptics`), native AIDL `IVibrator` V2 | **Working** |
 | **RGB LED & Flashlight** | PMI8994 LPG RGB (`leds-qcom-lpg`, AIDL `ILights` V2) & dual-channel rear torch (`leds-qcom-pmi8994-flash`, Quick Settings tile via `ICameraProvider`) | **Working** |
 | **Battery & Charging** | PMI8994 SMBCHG + Fuel Gauge (`qcom_smbb`), 1.5A USB charging & monotonic SoC/voltage | **Working** |
-| **Storage, Security & Boot** | UFS 2.0 (`624000.ufshc`), read-only `/` for ART AOT, persistent Lockscreen PIN/password (`IGatekeeper`), zero-repartition GMS `overlayfs`, direct Android boot, `adb reboot` / `bootloader` & 1 MB `ramoops` (`0x83500000`) | **Working** |
+| **Fingerprint (Pixel Imprint)** | FPC1020 (`fpc1020_tee` GPIO/IRQ + `/dev/uinput`), TrustZone `fpctzappfingerprint` over `/dev/qseecom` (`qseecom_compat` + `qseecomd` GPFS/RPMB), native AIDL V3 `IFingerprint` HAL | **Working** |
+| **Storage, Security & Boot** | UFS 2.0 (`624000.ufshc` + `SG`/RPMB `UFS_IOCTL_QUERY`), TrustZone `/dev/qseecom` + `qseecomd` listeners, hardware-backed TrustZone `IGatekeeper`, read-only `/` for ART AOT, zero-repartition GMS `overlayfs`, direct Android boot, `adb reboot` / `bootloader` & 1 MB `ramoops` (`0x83500000`) | **Working** |
 
 ### Known Limitations / Remaining
 - **Camera Capture (Rear IMX378 / Front IMX179):** `camera_hal` currently drives the Quick Settings flashlight; full V4L2 `qcom-camss` photo/video capture is not wired yet.
-- **Fingerprint (FPC1020):** Pixel Imprint capacitive sensor is not wired yet (requires TrustZone `/dev/qseecom` bridge + `fpc1020` driver + `IFingerprint` AIDL HAL).
 
 ## Build & Flash
 

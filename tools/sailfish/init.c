@@ -243,6 +243,8 @@ static void overlay_ueventd_file(const char *src_rc, const char *tmp_rc, const c
     char line[512];
     while (fgets(line, sizeof(line), in)) {
         if (strncmp(line, "/dev/ion", 8) == 0 ||
+            strncmp(line, "/dev/qseecom", 12) == 0 ||
+            strncmp(line, "/dev/uinput", 11) == 0 ||
             strncmp(line, "/dev/dma_heap/system ", 21) == 0 ||
             strncmp(line, "/dev/dma_heap/system\t", 21) == 0 ||
             strncmp(line, "/dev/dma_heap/system-uncached", 29) == 0 ||
@@ -252,8 +254,11 @@ static void overlay_ueventd_file(const char *src_rc, const char *tmp_rc, const c
         fputs(line, out);
     }
     fprintf(out,
-        "\n# Sailfish mainline DMA-BUF/ION/DRM permissions\n"
+        "\n# Sailfish mainline DMA-BUF/ION/DRM/QSEECOM permissions\n"
         "/dev/ion                                  0666   root       root\n"
+        "/dev/qseecom                              0666   system     drmrpc\n"
+        "/dev/uinput                               0666   system     input\n"
+        "/dev/sg*                                  0660   system     system\n"
         "/dev/dma_heap/system                      0666   system     system\n"
         "/dev/dma_heap/system-uncached             0666   system     system\n"
         "/dev/dri/*                                0666   root       graphics\n");
@@ -614,6 +619,7 @@ static void overlay_usb_configfs_rc(void) {
         "    setprop sys.usb.controller %s\n"
         "    setprop sys.usb.mtp.device_type 3\n"
         "    setprop ro.adb.secure 0\n"
+        "    setprop sys.keymaster.loaded true\n"
         "\n"
         "on post-fs-data\n"
         "    mkdir /data/adb 0700 root root\n"
@@ -1288,6 +1294,8 @@ static void setup_mdss_sysfs_mock(void) {
     chmod("/dev/dri/card1", 0666);
     chmod("/dev/dri/renderD128", 0666);
     chmod("/dev/ion", 0666);
+    chmod("/dev/qseecom", 0666);
+    chmod("/dev/uinput", 0666);
 
     usb_write("[+] Automated: MDSS sysfs mock initialized (10 pipes, SDE 5.0, panel s6e3fa5_cmd)\n");
 }
@@ -1753,7 +1761,6 @@ static bool prepare_android_rootfs(bool for_shell) {
         set_selinux_label("/tools/pause_stub", "u:object_r:vendor_file:s0");
         chmod("/tools/pause_stub", 0755);
         const char *legacy_daemons[] = {
-            "/mnt/system_a/vendor/bin/qseecomd",
             "/mnt/system_a/vendor/bin/time_daemon",
             "/mnt/system_a/vendor/bin/adsprpcd",
             "/mnt/system_a/vendor/bin/thermal-engine",
@@ -2120,10 +2127,15 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    chmod 0666 /dev/dri/card0\n"
         "\n"
         "on post-fs\n"
-        "    stop vendor.qseecomd\n"
         "    stop vendor.time_daemon\n"
         "    stop vendor.keymaster-3-0\n"
         "    stop vendor.configstore-hal\n"
+        "    mkdir /mnt/vendor/persist 0771 system system\n"
+        "    mount ext4 /dev/block/by-name/persist /mnt/vendor/persist noatime nosuid nodev\n"
+        "    mkdir /persist/data 0700 system system\n"
+        "    mkdir /persist/data/sfs 0700 system system\n"
+        "    mkdir /persist/data/tz 0700 system system\n"
+        "    mkdir /data/vendor_de/0/fpdata 0770 system system\n"
         "    setprop sys.listeners.registered true\n"
         "    setprop keystore.module_hash.sent true\n"
         "    setprop odsign.key.done 1\n"
@@ -2139,6 +2151,9 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    setprop keystore.module_hash.sent true\n"
         "    setprop odsign.key.done 1\n"
         "    setprop odsign.verification.done 1\n"
+        "    chmod 0755 /data/vendor_de\n"
+        "    chmod 0775 /data/vendor_de/0\n"
+        "    mkdir /data/vendor_de/0/fpdata 0770 system system\n"
         "%s"
         "    chmod 0664 /sys/fs/cgroup/cgroup.procs\n"
         "    copy /data/ld.config.sailfish.txt /linkerconfig/ld.config.txt\n"
@@ -2377,7 +2392,15 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    interface aidl android.hardware.gatekeeper.IGatekeeper/default\n"
         "    class hal\n"
         "    user root\n"
-        "    group system\n"
+        "    group system drmrpc\n"
+        "    setenv LD_LIBRARY_PATH /system/lib64:/vendor/lib64\n"
+        "\n"
+        "service sailfish_fingerprint_aidl /mnt/vendor/sailfish_bin/android.hardware.biometrics.fingerprint-service.sailfish\n"
+        "    interface aidl android.hardware.biometrics.fingerprint.IFingerprint/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system input drmrpc\n"
+        "    setenv LD_LIBRARY_PATH /system/lib64:/vendor/lib64\n"
         "\n"
         "service sailfish_nfc_aidl /system/bin/android.hardware.nfc-service.sailfish\n"
         "    interface aidl android.hardware.nfc.INfc/default\n"
@@ -3219,6 +3242,11 @@ static bool prepare_android_rootfs(bool for_shell) {
             "        <version>3</version>\n"
             "        <fqname>IComponentStore/default</fqname>\n"
             "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.biometrics.fingerprint</name>\n"
+            "        <version>3</version>\n"
+            "        <fqname>IFingerprint/default</fqname>\n"
+            "    </hal>\n"
             "    <sepolicy>\n"
             "        <version>29.0</version>\n"
             "    </sepolicy>\n"
@@ -3791,6 +3819,17 @@ static bool prepare_android_rootfs(bool for_shell) {
     mount("/dev/sda3", "/mnt/system_a/mnt/vendor/persist", "ext4", 0, NULL);
     set_selinux_label("/mnt/system_a/mnt/vendor/persist", "u:object_r:persist_file:s0");
 
+    /* Also mount persist at legacy /persist for stock qseecomd (DrmLibFs / SFS / GPFS) */
+    mkdir("/mnt/system_a/persist", 0771);
+    mount("/dev/sda3", "/mnt/system_a/persist", "ext4", 0, NULL);
+    set_selinux_label("/mnt/system_a/persist", "u:object_r:persist_file:s0");
+    mkdir("/mnt/system_a/persist/data", 0700);
+    chown("/mnt/system_a/persist/data", 1000, 1000);
+    mkdir("/mnt/system_a/persist/data/sfs", 0700);
+    chown("/mnt/system_a/persist/data/sfs", 1000, 1000);
+    mkdir("/mnt/system_a/persist/data/tz", 0700);
+    chown("/mnt/system_a/persist/data/tz", 1000, 1000);
+
     mkdir("/mnt/system_a/mnt/vendor/modem_fw", 0755);
     if (mount("/dev/sda25", "/mnt/system_a/mnt/vendor/modem_fw", "vfat", MS_RDONLY, NULL) != 0)
         mount("/dev/sda26", "/mnt/system_a/mnt/vendor/modem_fw", "vfat", MS_RDONLY, NULL);
@@ -3802,6 +3841,7 @@ static bool prepare_android_rootfs(bool for_shell) {
     {
         const struct { const char *src; const char *dst; } sf_bins[] = {
             { "/tools/codec2_hal",         "/mnt/system_a/mnt/vendor/sailfish_bin/android.hardware.media.c2-service.sailfish" },
+            { "/tools/fingerprint_hal",    "/mnt/system_a/mnt/vendor/sailfish_bin/android.hardware.biometrics.fingerprint-service.sailfish" },
             { "/tools/sailfish_rmtfs",     "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_rmtfs" },
             { "/tools/sailfish_qmi_test",  "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_qmi_test" },
             { "/tools/sailfish_radio_hal", "/mnt/system_a/mnt/vendor/sailfish_bin/sailfish_radio_hal" },
@@ -3827,12 +3867,12 @@ static bool prepare_android_rootfs(bool for_shell) {
     mkdir("/mnt/system_a/dev/block", 0755);
     mkdir("/mnt/system_a/dev/block/mapper", 0755);
     mkdir("/mnt/system_a/dev/block/by-name", 0755);
-    mkdir("/mnt/system_a/dev/block/bootdevice", 0755);
-    mkdir("/mnt/system_a/dev/block/bootdevice/by-name", 0755);
     mkdir("/mnt/system_a/dev/block/platform", 0755);
     mkdir("/mnt/system_a/dev/block/platform/soc", 0755);
     mkdir("/mnt/system_a/dev/block/platform/soc/624000.ufshc", 0755);
     mkdir("/mnt/system_a/dev/block/platform/soc/624000.ufshc/by-name", 0755);
+    unlink("/mnt/system_a/dev/block/bootdevice");
+    symlink("/dev/block/platform/soc/624000.ufshc", "/mnt/system_a/dev/block/bootdevice");
 
     int lcfd = open("/dev/loop-control", O_RDWR);
     for (int l = 0; l < 96; l++) {
@@ -3882,6 +3922,8 @@ static bool prepare_android_rootfs(bool for_shell) {
 
     /* Ensure /dev/ion device permissions and SELinux label */
     chmod("/dev/ion", 0666);
+    chmod("/dev/qseecom", 0666);
+    chmod("/dev/uinput", 0666);
     chmod("/mnt/system_a/dev/ion", 0666);
     set_selinux_label("/mnt/system_a/dev/ion", "u:object_r:ion_device:s0");
 
@@ -4136,7 +4178,6 @@ static void spawn_android_supervisor(void) {
 
     /* Apply critical boot properties */
     const char *props[][2] = {
-        { "ctl.stop", "vendor.qseecomd" },
         { "ctl.stop", "vendor.time_daemon" },
         { "ctl.stop", "vendor.keymaster-3-0" },
         { "ctl.stop", "vendor.configstore-hal" },

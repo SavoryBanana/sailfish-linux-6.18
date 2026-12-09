@@ -119,6 +119,11 @@ chmod +x "$SCRIPT_DIR/codec2_hal/build.sh"
 cp "$SCRIPT_DIR/codec2_hal/codec2_hal" "$OUT_DIR/initramfs_root/tools/codec2_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/codec2_hal"
 
+chmod +x "$SCRIPT_DIR/fingerprint_hal/build.sh"
+"$SCRIPT_DIR/fingerprint_hal/build.sh"
+cp "$SCRIPT_DIR/fingerprint_hal/fingerprint_hal" "$OUT_DIR/initramfs_root/tools/fingerprint_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/fingerprint_hal"
+
 chmod +x "$SCRIPT_DIR/lights_hal/build.sh"
 "$SCRIPT_DIR/lights_hal/build.sh"
 cp "$SCRIPT_DIR/lights_hal/lights_hal" "$OUT_DIR/initramfs_root/tools/lights_hal"
@@ -191,6 +196,7 @@ cp "$SCRIPT_DIR/android.hardware.power.xml" "$OUT_DIR/initramfs_root/tools/andro
 cp "$SCRIPT_DIR/android.hardware.sensors.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.sensors.xml"
 cp "$SCRIPT_DIR/android.hardware.bluetooth.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.bluetooth.xml"
 cp "$SCRIPT_DIR/android.hardware.media.c2.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.media.c2.xml"
+cp "$SCRIPT_DIR/android.hardware.biometrics.fingerprint.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.biometrics.fingerprint.xml"
 
 # Note: initramfs_root is embedded directly into the kernel Image via
 # CONFIG_INITRAMFS_SOURCE (compressed with XZ). Provide a minimal valid

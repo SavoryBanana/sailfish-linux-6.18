@@ -1350,3 +1350,41 @@
 	};
 };
 
+&tlmm {
+	fpc1020_irq_active: fpc1020-irq-active-state {
+		pins = "gpio86";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fpc1020_reset_active: fpc1020-reset-active-state {
+		pins = "gpio131";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+};
+
+&soc {
+	qseecom@86600000 {
+		compatible = "qcom,qseecom";
+		reg = <0x86600000 0x2200000>;
+		reg-names = "secapp-region";
+	};
+
+	fp_fpc1020 {
+		compatible = "fpc,fpc1020";
+		interrupt-parent = <&tlmm>;
+		interrupts = <86 IRQ_TYPE_EDGE_RISING>;
+		fpc,reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+		fpc,irq-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+		clocks = <&gcc GCC_BLSP1_AHB_CLK>,
+			 <&gcc GCC_BLSP1_QUP1_SPI_APPS_CLK>;
+		clock-names = "iface_clk", "core_clk";
+		pinctrl-names = "default";
+		pinctrl-0 = <&fpc1020_irq_active &fpc1020_reset_active>;
+	};
+};
+

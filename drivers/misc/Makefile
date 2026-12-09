@@ -79,3 +79,5 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 obj-$(CONFIG_SAILFISH_PN551_NFC) += sailfish_pn551.o
+obj-$(CONFIG_QSEECOM_COMPAT)	+= qseecom_compat.o
+obj-$(CONFIG_SAILFISH_FPC1020_TEE) += fpc1020_tee.o

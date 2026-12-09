@@ -2030,6 +2030,38 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
 
+int qcom_scm_qseecom_raw_call(u32 owner, u32 svc, u32 cmd, u32 arginfo,
+			      const u64 args[10], u64 res_out[3])
+{
+	struct qcom_scm_desc desc = {
+		.owner = owner,
+		.svc = svc,
+		.cmd = cmd,
+		.arginfo = arginfo,
+	};
+	struct qcom_scm_res scm_res = {};
+	int ret;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+
+	if (args)
+		memcpy(desc.args, args, sizeof(desc.args));
+
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	ret = qcom_scm_call(__scm->dev, &desc, &scm_res);
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+
+	if (res_out) {
+		res_out[0] = scm_res.result[0];
+		res_out[1] = scm_res.result[1];
+		res_out[2] = scm_res.result[2];
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_raw_call);
+
 /*
  * We do not yet support re-entrant calls via the qseecom interface. To prevent
  + any potential issues with this, only allow validated machines for now.
