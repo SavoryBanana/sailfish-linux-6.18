@@ -15,7 +15,54 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+struct sailfish_dma_heap_alloc {
+    uint64_t len;
+    uint32_t fd;
+    uint32_t fd_flags;
+    uint64_t heap_flags;
+};
+#define SAILFISH_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct sailfish_dma_heap_alloc)
+
+static int g_dma_heap_fd = -1;
+
+static int alloc_enc_dmabuf(const uint8_t *data, size_t len, uint32_t *out_alloc_len) {
+    uint32_t alloc_len = (uint32_t)((len + 4095u) & ~4095u);
+    if (g_dma_heap_fd < 0)
+        g_dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (g_dma_heap_fd >= 0) {
+        struct sailfish_dma_heap_alloc req;
+        memset(&req, 0, sizeof(req));
+        req.len = alloc_len;
+        req.fd_flags = O_RDWR | O_CLOEXEC;
+        if (ioctl(g_dma_heap_fd, SAILFISH_DMA_HEAP_IOCTL_ALLOC, &req) == 0 && (int)req.fd >= 0) {
+            void *map = mmap(NULL, alloc_len, PROT_READ | PROT_WRITE, MAP_SHARED, (int)req.fd, 0);
+            if (map != MAP_FAILED) {
+                memcpy(map, data, len);
+                munmap(map, alloc_len);
+                *out_alloc_len = alloc_len;
+                return (int)req.fd;
+            }
+            close((int)req.fd);
+        }
+    }
+    int mfd = (int)syscall(__NR_memfd_create, "c2enc", MFD_CLOEXEC);
+    if (mfd >= 0) {
+        if (ftruncate(mfd, (off_t)alloc_len) == 0 && pwrite(mfd, data, len, 0) == (ssize_t)len) {
+            *out_alloc_len = alloc_len;
+            return mfd;
+        }
+        close(mfd);
+    }
+    *out_alloc_len = 0;
+    return -1;
+}
 
 /* Minimal libbinder_ndk & libnativewindow opaque types */
 typedef struct AIBinder AIBinder;
@@ -133,8 +180,8 @@ enum {
 
     /* C2Param::Index constants (verified against Android 17 libsfplugin_ccodec.so) */
     C2_PARAM_API_LEVEL             = 0xC0000800u,
-    C2_PARAM_DOMAIN                = 0xA0000804u, /* C2ComponentDomainSetting */
-    C2_PARAM_KIND                  = 0xA0000805u, /* C2ComponentKindSetting */
+    C2_PARAM_KIND                  = 0xA0000804u, /* C2ComponentKindSetting */
+    C2_PARAM_DOMAIN                = 0xA0000805u, /* C2ComponentDomainSetting */
     C2_PARAM_IN_MEDIA_TYPE_PORT    = 0x8001080Cu, /* C2PortMediaTypeSetting::input */
     C2_PARAM_IN_MEDIA_TYPE_STREAM  = 0x8201080Cu, /* C2StreamMediaTypeSetting::input */
     C2_PARAM_OUT_MEDIA_TYPE_PORT   = 0x9001080Cu, /* C2PortMediaTypeSetting::output */
@@ -155,9 +202,25 @@ enum {
     C2_PARAM_OUT_PIC_SIZE          = 0xD2001800u, /* C2StreamPictureSizeInfo::output */
     C2_PARAM_OUT_CROP_RECT         = 0xD2001801u, /* C2StreamCropRectInfo::output */
     C2_PARAM_OUT_PIXEL_FORMAT      = 0xD2001810u, /* C2StreamPixelFormatInfo::output */
-    C2_PARAM_OUT_PROFILE_LEVEL     = 0xC2000808u, /* C2StreamProfileLevelInfo::output */
+    C2_PARAM_OUT_PROFILE_LEVEL     = 0xC2000808u, /* C2StreamProfileLevelInfo::input */
+    /* Encoder-specific C2Param::Index constants */
+    C2_PARAM_IN_PIC_SIZE           = 0xC2001800u, /* C2StreamPictureSizeInfo::input */
+    C2_PARAM_IN_PIXEL_FORMAT       = 0xC2001810u, /* C2StreamPixelFormatInfo::input */
+    C2_PARAM_OUT_BITRATE           = 0xD200081Eu, /* C2StreamBitrateInfo::output */
+    C2_PARAM_OUT_FRAME_RATE        = 0xD2002000u, /* C2StreamFrameRateInfo::output */
+    C2_PARAM_IN_FRAME_RATE         = 0xC2002000u, /* C2StreamFrameRateInfo::input */
+    C2_PARAM_OUT_ENC_PROFILE_LEVEL = 0xD2000808u, /* C2StreamProfileLevelInfo::output */
+    C2_PARAM_OUT_INIT_DATA         = 0xD2010809u, /* C2StreamInitDataInfo::output (CSD) */
+    C2_PARAM_OUT_SYNC_INTERVAL     = 0x52002005u, /* C2StreamSyncFrameIntervalTuning::output */
+    C2_PARAM_OUT_REQ_SYNC          = 0x52002006u, /* C2StreamRequestSyncFrameTuning::output */
+    C2_PARAM_OUT_PICTURE_TYPE      = 0xD2001810u, /* C2StreamPictureTypeMaskInfo::output */
+    C2_PARAM_OUT_MAX_BUF_SIZE      = 0xD200081Au, /* C2StreamMaxBufferSizeInfo::output */
 
     /* AHardwareBuffer format & usage */
+    AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM = 1,
+    AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM = 2,
+    AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM = 5,
+    AHARDWAREBUFFER_FORMAT_BLOB         = 0x21,
     AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 = 0x23,
     AHARDWAREBUFFER_USAGE_CPU_READ_RARELY = 2ULL,
     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN = 3ULL,
@@ -192,6 +255,7 @@ static struct {
     int32_t (*transact)(AIBinder *, uint32_t, AParcel **, AParcel **, uint32_t);
     void (*AParcel_delete)(AParcel *);
     AStatus *(*AStatus_newOk)(void);
+    AStatus *(*AStatus_fromServiceSpecificError)(int32_t);
     void (*AStatus_delete)(AStatus *);
     int32_t (*writeStatusHeader)(AParcel *, const AStatus *);
     int32_t (*writeInt32)(AParcel *, int32_t);
@@ -224,6 +288,7 @@ static struct {
     void (*ahb_release)(AHardwareBuffer *);
     void (*ahb_describe)(const AHardwareBuffer *, AHardwareBuffer_Desc *);
     const void *(*ahb_getNativeHandle)(const AHardwareBuffer *);
+    int (*ahb_lock)(AHardwareBuffer *, uint64_t, int32_t, const void *, void **);
     int (*ahb_lockPlanes)(AHardwareBuffer *, uint64_t, int32_t, const void *, AHardwareBuffer_Planes *);
     int (*ahb_unlock)(AHardwareBuffer *, int32_t *);
     int32_t (*ahb_writeToParcel)(const AHardwareBuffer *, AParcel *);
@@ -297,6 +362,12 @@ static void p_end(AParcel *p, int32_t start) {
 
 static void write_ok_header(AParcel *out) {
     AStatus *st = G.AStatus_newOk();
+    G.writeStatusHeader(out, st);
+    G.AStatus_delete(st);
+}
+
+static void write_c2_err_header(AParcel *out, int32_t c2_err) {
+    AStatus *st = G.AStatus_fromServiceSpecificError(c2_err);
     G.writeStatusHeader(out, st);
     G.AStatus_delete(st);
 }
@@ -480,6 +551,7 @@ static const codec_def_t k_codecs[] = {
     { "c2.qcom.hevc.decoder", "video/hevc",          "OMX.qcom.video.decoder.hevc", V4L2_PIX_FMT_HEVC, C2_KIND_DECODER },
     { "c2.qcom.vp9.decoder",  "video/x-vnd.on2.vp9", "OMX.qcom.video.decoder.vp9",  V4L2_PIX_FMT_VP9,  C2_KIND_DECODER },
     { "c2.qcom.vp8.decoder",  "video/x-vnd.on2.vp8", "OMX.qcom.video.decoder.vp8",  V4L2_PIX_FMT_VP8,  C2_KIND_DECODER },
+    { "c2.qcom.avc.encoder",  "video/avc",           "OMX.qcom.video.encoder.avc",  V4L2_PIX_FMT_H264, C2_KIND_ENCODER },
 };
 #define NUM_CODECS ((int)(sizeof(k_codecs) / sizeof(k_codecs[0])))
 
@@ -503,6 +575,12 @@ typedef struct {
     uint32_t flags;
     uint8_t *data;
     size_t len;
+    AHardwareBuffer *ahb;
+    int g_fd;
+    uint32_t g_w;
+    uint32_t g_h;
+    uint32_t g_stride_bytes;
+    uint32_t g_fmt;
 } queued_input_t;
 
 typedef struct {
@@ -565,6 +643,13 @@ typedef struct {
     uint8_t *csd_buf;
     size_t csd_len;
     bool csd_pending;
+
+    /* Encoder state (/dev/video1 qcom-venus-encoder) */
+    uint32_t bitrate;
+    float fps;
+    int64_t sync_interval_us;
+    bool req_sync_frame;
+    bool enc_csd_sent;
 } c2_comp_t;
 
 static int32_t g_next_id = 1;
@@ -604,6 +689,7 @@ static int32_t build_query_params(c2_comp_t *c, const int32_t *indices, int32_t 
                                   uint8_t *out_buf, size_t cap) {
     uint8_t *p = out_buf;
     uint8_t *end = out_buf + cap;
+    bool is_enc = (c && c->def && c->def->kind == C2_KIND_ENCODER);
     for (int32_t i = 0; i < count; i++) {
         uint32_t idx = (uint32_t)indices[i];
         switch (idx) {
@@ -618,45 +704,41 @@ static int32_t build_query_params(c2_comp_t *c, const int32_t *indices, int32_t 
             break;
         case C2_PARAM_IN_BUF_TYPE_PORT:
         case C2_PARAM_IN_BUF_TYPE_STREAM:
-            append_c2_u32(&p, end, idx, 1); /* C2BufferData::LINEAR = 1 */
+            append_c2_u32(&p, end, idx, is_enc ? 3u : 1u); /* GRAPHIC=3, LINEAR=1 */
             break;
         case C2_PARAM_OUT_BUF_TYPE_PORT:
         case C2_PARAM_OUT_BUF_TYPE_STREAM:
-            append_c2_u32(&p, end, idx, 3); /* C2BufferData::GRAPHIC = 3 */
+            append_c2_u32(&p, end, idx, is_enc ? 1u : 3u);
             break;
         case C2_PARAM_IN_MEDIA_TYPE_PORT:
         case C2_PARAM_IN_MEDIA_TYPE_STREAM:
-            append_c2_str(&p, end, idx, c ? c->def->media_type : "video/avc");
+            append_c2_str(&p, end, idx, is_enc ? "video/raw" : (c ? c->def->media_type : "video/avc"));
             break;
         case C2_PARAM_OUT_MEDIA_TYPE_PORT:
         case C2_PARAM_OUT_MEDIA_TYPE_STREAM:
-            append_c2_str(&p, end, idx, "video/raw");
+            append_c2_str(&p, end, idx, is_enc ? (c ? c->def->media_type : "video/avc") : "video/raw");
             break;
         case C2_PARAM_IN_ACTUAL_DELAY:
-            /* Allow enough in-flight input frames for H.264/HEVC hierarchical B-frame reordering
-             * without increasing output GraphicsTracker maxDequeue. */
-            append_c2_u32(&p, end, idx, 12);
+            append_c2_u32(&p, end, idx, is_enc ? 4u : 12u);
             break;
         case C2_PARAM_PIPELINE_DELAY:
             append_c2_u32(&p, end, idx, 0);
             break;
         case C2_PARAM_OUT_ACTUAL_DELAY:
-            /* GraphicsTracker sets maxDequeue = outputDelay + 19. Setting 12 gives
-             * maxDequeue = 31 (<= MAX_V4L2_BUFS 32, zero slot eviction) while leaving
-             * >= 17 buffers for Venus H.264 High Profile DPB (min 15) even when NuPlayer
-             * holds 14 frames ahead. */
-            append_c2_u32(&p, end, idx, 12);
+            append_c2_u32(&p, end, idx, is_enc ? 4u : 12u);
             break;
         case C2_PARAM_IN_SUGGESTED_COUNT:
-            append_c2_u32(&p, end, idx, 16);
+            append_c2_u32(&p, end, idx, is_enc ? 8u : 16u);
             break;
         case C2_PARAM_OUT_SUGGESTED_COUNT:
-            append_c2_u32(&p, end, idx, 16);
+            append_c2_u32(&p, end, idx, is_enc ? 8u : 16u);
             break;
         case C2_PARAM_IN_MAX_BUF_SIZE:
+        case C2_PARAM_OUT_MAX_BUF_SIZE:
             append_c2_u32(&p, end, idx, c ? c->max_in_size : (2 * 1024 * 1024));
             break;
         case C2_PARAM_OUT_PIC_SIZE:
+        case C2_PARAM_IN_PIC_SIZE:
             if (p + 16 <= end) {
                 append_u32(&p, end, 16);
                 append_u32(&p, end, idx);
@@ -668,21 +750,51 @@ static int32_t build_query_params(c2_comp_t *c, const int32_t *indices, int32_t 
             /* Let CCodecConfig derive crop(0, 0, width-1, height-1) from PictureSize */
             break;
         case C2_PARAM_OUT_PIXEL_FORMAT:
+            append_c2_u32(&p, end, idx, is_enc ? 1u : AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420);
+            break;
+        case C2_PARAM_IN_PIXEL_FORMAT:
             append_c2_u32(&p, end, idx, AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420);
             break;
         case C2_PARAM_IN_ALLOCATORS:
-            append_c2_u32(&p, end, idx, C2_ALLOCATOR_BLOB);
+            append_c2_u32(&p, end, idx, is_enc ? C2_ALLOCATOR_GRALLOC : C2_ALLOCATOR_BLOB);
             break;
         case C2_PARAM_OUT_ALLOCATORS:
-            append_c2_u32(&p, end, idx, C2_ALLOCATOR_GRALLOC);
+            append_c2_u32(&p, end, idx, is_enc ? C2_ALLOCATOR_BLOB : C2_ALLOCATOR_GRALLOC);
             break;
         case C2_PARAM_OUT_SURFACE_ALLOCATOR:
-            append_c2_u32(&p, end, idx, C2_ALLOCATOR_BUFFERQUEUE);
+            if (!is_enc)
+                append_c2_u32(&p, end, idx, C2_ALLOCATOR_BUFFERQUEUE);
             break;
-        case C2_PARAM_OUT_PROFILE_LEVEL: {
+        case C2_PARAM_OUT_BITRATE:
+            append_c2_u32(&p, end, idx, c ? c->bitrate : 8000000u);
+            break;
+        case C2_PARAM_OUT_FRAME_RATE:
+        case C2_PARAM_IN_FRAME_RATE: {
+            float fv = c ? c->fps : 30.0f;
+            uint32_t fb = 0;
+            memcpy(&fb, &fv, 4);
+            append_c2_u32(&p, end, idx, fb);
+            break;
+        }
+        case C2_PARAM_OUT_SYNC_INTERVAL:
+            if (p + 16 <= end) {
+                int64_t si = c ? c->sync_interval_us : 1000000LL;
+                uint32_t lo = (uint32_t)(si & 0xFFFFFFFFu);
+                uint32_t hi = (uint32_t)(((uint64_t)si) >> 32);
+                append_u32(&p, end, 16);
+                append_u32(&p, end, idx);
+                append_u32(&p, end, lo);
+                append_u32(&p, end, hi);
+            }
+            break;
+        case C2_PARAM_OUT_REQ_SYNC:
+            append_c2_u32(&p, end, idx, 0);
+            break;
+        case C2_PARAM_OUT_PROFILE_LEVEL:
+        case C2_PARAM_OUT_ENC_PROFILE_LEVEL: {
             const char *mt = (c && c->def && c->def->media_type) ? c->def->media_type : "video/avc";
             uint32_t prof = 0x5004u; /* PROFILE_AVC_HIGH */
-            uint32_t lvl  = 0x500Fu; /* LEVEL_AVC_5_1 */
+            uint32_t lvl  = is_enc ? 0x500Du : 0x500Fu; /* LEVEL_AVC_4_2 / 5_1 */
             if (strcmp(mt, "video/hevc") == 0) {
                 prof = 0x6000u; /* PROFILE_HEVC_MAIN */
                 lvl  = 0x6010u; /* LEVEL_HEVC_MAIN_5_1 */
@@ -714,7 +826,7 @@ static void apply_config_params(c2_comp_t *c, const uint8_t *buf, int32_t len) {
         memcpy(&sz, buf + off, 4);
         memcpy(&idx, buf + off + 4, 4);
         if (sz < 8 || off + (int32_t)sz > len) break;
-        if (idx == C2_PARAM_OUT_PIC_SIZE && sz >= 16) {
+        if ((idx == C2_PARAM_OUT_PIC_SIZE || idx == C2_PARAM_IN_PIC_SIZE) && sz >= 16) {
             uint32_t w = 0, h = 0;
             memcpy(&w, buf + off + 8, 4);
             memcpy(&h, buf + off + 12, 4);
@@ -722,11 +834,40 @@ static void apply_config_params(c2_comp_t *c, const uint8_t *buf, int32_t len) {
                 c->width = w;
                 c->height = h;
             }
-        } else if (idx == C2_PARAM_IN_MAX_BUF_SIZE && sz >= 12) {
+        } else if ((idx == C2_PARAM_IN_MAX_BUF_SIZE || idx == C2_PARAM_OUT_MAX_BUF_SIZE) && sz >= 12) {
             uint32_t m = 0;
             memcpy(&m, buf + off + 8, 4);
             if (m >= 65536 && m <= 16 * 1024 * 1024)
                 c->max_in_size = m;
+        } else if (idx == C2_PARAM_OUT_BITRATE && sz >= 12) {
+            uint32_t br = 0;
+            memcpy(&br, buf + off + 8, 4);
+            if (br >= 64000 && br <= 50000000) {
+                c->bitrate = br;
+                if (c->started && c->vfd >= 0 && c->def->kind == C2_KIND_ENCODER) {
+                    struct v4l2_control ctrl = { .id = V4L2_CID_MPEG_VIDEO_BITRATE, .value = (int32_t)br };
+                    xioctl(c->vfd, VIDIOC_S_CTRL, &ctrl);
+                }
+            }
+        } else if ((idx == C2_PARAM_OUT_FRAME_RATE || idx == C2_PARAM_IN_FRAME_RATE) && sz >= 12) {
+            float fv = 0.0f;
+            memcpy(&fv, buf + off + 8, 4);
+            if (fv >= 1.0f && fv <= 120.0f)
+                c->fps = fv;
+        } else if (idx == C2_PARAM_OUT_SYNC_INTERVAL && sz >= 16) {
+            int64_t si = 0;
+            memcpy(&si, buf + off + 8, 8);
+            c->sync_interval_us = si;
+        } else if (idx == C2_PARAM_OUT_REQ_SYNC && sz >= 12) {
+            uint32_t req = 0;
+            memcpy(&req, buf + off + 8, 4);
+            if (req) {
+                c->req_sync_frame = true;
+                if (c->started && c->vfd >= 0 && c->def->kind == C2_KIND_ENCODER) {
+                    struct v4l2_control ctrl = { .id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, .value = 1 };
+                    xioctl(c->vfd, VIDIOC_S_CTRL, &ctrl);
+                }
+            }
         }
         off += (int32_t)((sz + 7) & ~7u);
     }
@@ -741,7 +882,19 @@ typedef struct {
     uint32_t flags;
     AHardwareBuffer *ahb;
     bool send_config;
+    bool is_linear;
+    bool is_keyframe;
+    int linear_fd;
+    uint32_t linear_len;
+    uint32_t linear_alloc_len;
+    const uint8_t *csd_data;
+    size_t csd_len;
 } done_work_ctx_t;
+
+static int32_t write_fd_elem(AParcel *p, const void *arr, size_t idx) {
+    const int *fds = (const int *)arr;
+    return G.writeParcelFileDescriptor(p, fds[idx]);
+}
 
 static int32_t write_empty_parcelable_elem(AParcel *p, const void *arr, size_t idx) {
     (void)p; (void)arr; (void)idx;
@@ -754,16 +907,27 @@ static int32_t write_done_block_elem(AParcel *p, const void *arr, size_t idx) {
     G.writeInt32(p, 1); /* non-null Block */
     int32_t s = p_begin(p);
     G.writeInt32(p, 0); /* index = 0 into baseBlocks[] */
-    /* C2Hal_RectInfo (C2GlobalParam<C2Info, C2Rect, 1> = 0xE0000001u: left, top, width, height) */
-    uint32_t rect_meta[6] = {
-        24u,
-        0xE0000001u,
-        0u,
-        0u,
-        ctx->c->width,
-        ctx->c->height,
-    };
-    write_c2_params(p, (const uint8_t *)rect_meta, (int32_t)sizeof(rect_meta)); /* meta */
+    if (ctx->is_linear) {
+        /* C2Hal_RangeInfo (C2GlobalParam<C2Info, C2Range, 0> = 0xE0000000u: offset, length) */
+        uint32_t range_meta[4] = {
+            16u,
+            0xE0000000u,
+            0u,
+            ctx->linear_len,
+        };
+        write_c2_params(p, (const uint8_t *)range_meta, (int32_t)sizeof(range_meta));
+    } else {
+        /* C2Hal_RectInfo (C2GlobalParam<C2Info, C2Rect, 1> = 0xE0000001u: left, top, width, height) */
+        uint32_t rect_meta[6] = {
+            24u,
+            0xE0000001u,
+            0u,
+            0u,
+            ctx->c->width,
+            ctx->c->height,
+        };
+        write_c2_params(p, (const uint8_t *)rect_meta, (int32_t)sizeof(rect_meta)); /* meta */
+    }
     /* fence NativeHandle (non-null empty) */
     G.writeInt32(p, 1);
     int32_t fs = p_begin(p);
@@ -775,10 +939,17 @@ static int32_t write_done_block_elem(AParcel *p, const void *arr, size_t idx) {
 }
 
 static int32_t write_done_buffer_elem(AParcel *p, const void *arr, size_t idx) {
-    (void)arr; (void)idx;
+    const done_work_ctx_t *ctx = (const done_work_ctx_t *)arr;
+    (void)idx;
     G.writeInt32(p, 1); /* non-null Buffer */
     int32_t s = p_begin(p);
-    write_c2_params(p, NULL, 0); /* info */
+    if (ctx->is_linear && ctx->is_keyframe) {
+        /* C2StreamPictureTypeInfo::output (12 bytes, 8-byte aligned to 16): SYNC_FRAME = 1 */
+        uint32_t pt_info[4] = { 12u, C2_PARAM_OUT_PICTURE_TYPE, 1u, 0u };
+        write_c2_params(p, (const uint8_t *)pt_info, 16);
+    } else {
+        write_c2_params(p, NULL, 0); /* info */
+    }
     G.writeParcelableArray(p, arr, 1, write_done_block_elem); /* blocks[1] */
     p_end(p, s);
     return STATUS_OK;
@@ -803,11 +974,23 @@ static int32_t write_done_worklet_elem(AParcel *p, const void *arr, size_t idx) 
     G.writeInt64(p, ctx->frame_index);
     G.writeInt64(p, ctx->custom_ordinal);
     p_end(p, ord);
-    /* buffers[1] if ahb != NULL else [0] */
-    G.writeParcelableArray(p, ctx->ahb ? (const void *)ctx : (const void *)g_empty_buf,
-                           ctx->ahb ? 1 : 0, write_done_buffer_elem);
-    /* configUpdate Params (PictureSize on format change; CCodecConfig derives crop) */
-    if (ctx->send_config) {
+    /* buffers[1] if ahb != NULL or linear_fd >= 0 else [0] */
+    bool has_buf = (ctx->ahb != NULL || ctx->linear_fd >= 0);
+    G.writeParcelableArray(p, has_buf ? (const void *)ctx : (const void *)g_empty_buf,
+                           has_buf ? 1 : 0, write_done_buffer_elem);
+    /* configUpdate Params (PictureSize on decoder format change, or InitData CSD on encoder) */
+    if (ctx->csd_data && ctx->csd_len > 0 && ctx->csd_len <= 512) {
+        uint8_t csd_blob[544];
+        size_t sz = 8 + ctx->csd_len;
+        size_t aligned = (sz + 7) & ~(size_t)7;
+        memset(csd_blob, 0, aligned);
+        uint32_t sz32 = (uint32_t)sz;
+        uint32_t idx32 = C2_PARAM_OUT_INIT_DATA;
+        memcpy(csd_blob, &sz32, 4);
+        memcpy(csd_blob + 4, &idx32, 4);
+        memcpy(csd_blob + 8, ctx->csd_data, ctx->csd_len);
+        write_c2_params(p, csd_blob, (int32_t)aligned);
+    } else if (ctx->send_config) {
         uint32_t cfg_blob[4] = {
             16u, C2_PARAM_OUT_PIC_SIZE, ctx->c->width, ctx->c->height,
         };
@@ -853,6 +1036,22 @@ static int32_t write_done_work_elem(AParcel *p, const void *arr, size_t idx) {
 static int32_t write_done_baseblock_elem(AParcel *p, const void *arr, size_t idx) {
     const done_work_ctx_t *ctx = (const done_work_ctx_t *)arr;
     (void)idx;
+    if (ctx->is_linear && ctx->linear_fd >= 0) {
+        G.writeInt32(p, 1); /* non-null BaseBlock union */
+        G.writeInt32(p, 0); /* tag = 0 (nativeBlock: C2HandleIon) */
+        G.writeInt32(p, 1); /* non-null NativeHandle */
+        int32_t ns = p_begin(p);
+        G.writeParcelableArray(p, &ctx->linear_fd, 1, write_fd_elem);
+        uint64_t asz = (uint64_t)ctx->linear_alloc_len;
+        int32_t ints[3] = {
+            (int32_t)(asz & 0xFFFFFFFFu),
+            (int32_t)(asz >> 32),
+            (int32_t)0xc2696f00u, /* C2HandleIon magic ('\xc2io\0') */
+        };
+        G.writeInt32Array(p, ints, 3);
+        p_end(p, ns);
+        return STATUS_OK;
+    }
     G.writeInt32(p, 1); /* non-null BaseBlock union */
     G.writeInt32(p, 1); /* tag = 1 (ahwb) */
     G.writeInt32(p, 1); /* non-null AHardwareBuffer */
@@ -885,6 +1084,7 @@ static void send_work_done(c2_comp_t *c, int64_t frame_index, int64_t ts_us,
         .flags = flags,
         .ahb = ahb,
         .send_config = send_cfg,
+        .linear_fd = -1,
     };
 
     /* WorkBundle */
@@ -900,6 +1100,58 @@ static void send_work_done(c2_comp_t *c, int64_t frame_index, int64_t ts_us,
     if (tr != STATUS_OK) {
         char msg[96];
         snprintf(msg, sizeof(msg), "<4>sailfish_codec2_hal: onWorkDone transact err=%d\n", tr);
+        klog(msg);
+    }
+}
+
+static void send_enc_work_done(c2_comp_t *c, int64_t frame_index, int64_t ts_us,
+                               int64_t custom_ordinal, uint32_t flags,
+                               bool is_keyframe,
+                               const uint8_t *data, size_t len,
+                               const uint8_t *csd_data, size_t csd_len) {
+    if (!c->listener) return;
+    int mfd = -1;
+    uint32_t alloc_len = 0;
+    if (data && len > 0)
+        mfd = alloc_enc_dmabuf(data, len, &alloc_len);
+
+    AParcel *in = NULL, *out = NULL;
+    int32_t pt = G.prepareTransaction(c->listener, &in);
+    if (pt != STATUS_OK || !in) {
+        if (mfd >= 0) close(mfd);
+        return;
+    }
+
+    done_work_ctx_t ctx = {
+        .c = c,
+        .frame_index = frame_index,
+        .timestamp_us = ts_us,
+        .custom_ordinal = custom_ordinal,
+        .flags = flags,
+        .ahb = NULL,
+        .send_config = false,
+        .is_linear = true,
+        .is_keyframe = is_keyframe,
+        .linear_fd = mfd,
+        .linear_len = (mfd >= 0) ? (uint32_t)len : 0u,
+        .linear_alloc_len = alloc_len,
+        .csd_data = csd_data,
+        .csd_len = csd_len,
+    };
+
+    G.writeInt32(in, 1);
+    int32_t wb = p_begin(in);
+    G.writeParcelableArray(in, &ctx, 1, write_done_work_elem);
+    G.writeParcelableArray(in, (mfd >= 0) ? (const void *)&ctx : (const void *)g_empty_buf,
+                           (mfd >= 0) ? 1 : 0, write_done_baseblock_elem);
+    p_end(in, wb);
+
+    int32_t tr = G.transact(c->listener, LISTENER_TX_ON_WORK_DONE, &in, &out, FLAG_ONEWAY);
+    if (out) G.AParcel_delete(out);
+    if (mfd >= 0) close(mfd);
+    if (tr != STATUS_OK) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "<4>sailfish_codec2_hal: enc onWorkDone transact err=%d\n", tr);
         klog(msg);
     }
 }
@@ -2011,16 +2263,550 @@ static void v4l2_stop_dec(c2_comp_t *c) {
     c->wake_fd = -1;
     }
     while (c->q_count > 0) {
-        free(c->q[c->q_head].data);
+        queued_input_t *qi = &c->q[c->q_head];
+        free(qi->data);
+        if (qi->ahb && G.ahb_release) G.ahb_release(qi->ahb);
+        if (qi->g_fd >= 0) close(qi->g_fd);
+        qi->data = NULL;
+        qi->ahb = NULL;
+        qi->g_fd = -1;
         c->q_head = (c->q_head + 1) % 32;
         c->q_count--;
     }
     c->started = false;
     c->cap_started = false;
+    c->enc_csd_sent = false;
     free(c->csd_buf);
     c->csd_buf = NULL;
     c->csd_len = 0;
     c->csd_pending = false;
+}
+
+/* Fast integer BT.601 RGBA/BGRA -> NV12 conversion (2x2 blocks).
+ * Stages source rows and destination rows through L1-cached stack buffers
+ * because both the gralloc DMA-BUF source and the V4L2 MMAP destination are
+ * uncached write-combining mappings on ARM64 (byte-by-byte reads from WC
+ * memory are ~50-100x slower than sequential memcpy bursts). */
+static void rgba_to_nv12(const uint8_t *src, uint32_t src_stride,
+                         uint8_t *dst_y, uint8_t *dst_uv, uint32_t dst_stride,
+                         uint32_t w, uint32_t h, bool is_bgra) {
+    uint32_t w2 = w & ~1u;
+    uint32_t h2 = h & ~1u;
+    int r_idx = is_bgra ? 2 : 0;
+    int b_idx = is_bgra ? 0 : 2;
+    uint8_t srow0[2048 * 4];
+    uint8_t srow1[2048 * 4];
+    uint8_t yrow0[2048];
+    uint8_t yrow1[2048];
+    uint8_t uvrow[2048];
+
+    for (uint32_t y = 0; y < h2; y += 2) {
+        const uint8_t *s0 = src + (size_t)y * src_stride;
+        const uint8_t *s1 = s0 + src_stride;
+        uint8_t *y0 = dst_y + (size_t)y * dst_stride;
+        uint8_t *y1 = y0 + dst_stride;
+        uint8_t *uv = dst_uv + (size_t)(y >> 1) * dst_stride;
+
+        for (uint32_t x0 = 0; x0 < w2; x0 += 2048) {
+            uint32_t cw = w2 - x0;
+            if (cw > 2048) cw = 2048;
+            memcpy(srow0, s0 + (size_t)x0 * 4, (size_t)cw * 4);
+            memcpy(srow1, s1 + (size_t)x0 * 4, (size_t)cw * 4);
+
+            for (uint32_t x = 0; x < cw; x += 2) {
+                const uint8_t *p00 = srow0 + x * 4;
+                const uint8_t *p01 = p00 + 4;
+                const uint8_t *p10 = srow1 + x * 4;
+                const uint8_t *p11 = p10 + 4;
+                int r00 = p00[r_idx], g00 = p00[1], b00 = p00[b_idx];
+                int r01 = p01[r_idx], g01 = p01[1], b01 = p01[b_idx];
+                int r10 = p10[r_idx], g10 = p10[1], b10 = p10[b_idx];
+                int r11 = p11[r_idx], g11 = p11[1], b11 = p11[b_idx];
+
+                yrow0[x]     = (uint8_t)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                yrow0[x + 1] = (uint8_t)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                yrow1[x]     = (uint8_t)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                yrow1[x + 1] = (uint8_t)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                int r = (r00 + r01 + r10 + r11) >> 2;
+                int g = (g00 + g01 + g10 + g11) >> 2;
+                int b = (b00 + b01 + b10 + b11) >> 2;
+                uvrow[x]     = (uint8_t)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                uvrow[x + 1] = (uint8_t)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+
+            memcpy(y0 + x0, yrow0, cw);
+            memcpy(y1 + x0, yrow1, cw);
+            memcpy(uv + x0, uvrow, cw);
+        }
+    }
+}
+
+static bool fill_nv12_from_input(c2_comp_t *c, const queued_input_t *qi,
+                                 uint8_t *dst, size_t dst_cap) {
+    uint32_t w = c->width;
+    uint32_t h = c->height;
+    uint32_t dst_stride = c->stride;
+    uint32_t dst_slice = c->slice_h;
+    size_t uv_off = (size_t)dst_stride * dst_slice;
+    if (uv_off + (size_t)dst_stride * (h / 2) > dst_cap)
+        return false;
+    uint8_t *dst_y = dst;
+    uint8_t *dst_uv = dst + uv_off;
+
+    if (qi->ahb && G.ahb_describe && G.ahb_unlock) {
+        AHardwareBuffer_Desc desc;
+        memset(&desc, 0, sizeof(desc));
+        G.ahb_describe(qi->ahb, &desc);
+        uint32_t cw = (desc.width > 0 && desc.width < w) ? desc.width : w;
+        uint32_t ch = (desc.height > 0 && desc.height < h) ? desc.height : h;
+
+        if ((desc.format == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 || desc.format == 0x11) &&
+            G.ahb_lockPlanes) {
+            AHardwareBuffer_Planes pl;
+            memset(&pl, 0, sizeof(pl));
+            if (G.ahb_lockPlanes(qi->ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pl) != 0)
+                return false;
+            if (pl.planeCount >= 3 && pl.planes[0].data && pl.planes[1].data && pl.planes[2].data) {
+                const uint8_t *sy = (const uint8_t *)pl.planes[0].data;
+                const uint8_t *su = (const uint8_t *)pl.planes[1].data;
+                const uint8_t *sv = (const uint8_t *)pl.planes[2].data;
+                for (uint32_t row = 0; row < ch; row++)
+                    memcpy(dst_y + (size_t)row * dst_stride, sy + (size_t)row * pl.planes[0].rowStride, cw);
+                uint32_t u_ps = pl.planes[1].pixelStride ? pl.planes[1].pixelStride : 1;
+                uint32_t v_ps = pl.planes[2].pixelStride ? pl.planes[2].pixelStride : 1;
+                for (uint32_t row = 0; row < ch / 2; row++) {
+                    const uint8_t *ur = su + (size_t)row * pl.planes[1].rowStride;
+                    const uint8_t *vr = sv + (size_t)row * pl.planes[2].rowStride;
+                    uint8_t *dr = dst_uv + (size_t)row * dst_stride;
+                    for (uint32_t x = 0; x < cw / 2; x++) {
+                        dr[x * 2]     = ur[x * u_ps];
+                        dr[x * 2 + 1] = vr[x * v_ps];
+                    }
+                }
+            }
+            G.ahb_unlock(qi->ahb, NULL);
+            return true;
+        }
+        if (G.ahb_lock) {
+            void *src = NULL;
+            if (G.ahb_lock(qi->ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &src) != 0 || !src)
+                return false;
+            uint32_t src_stride = desc.stride * 4;
+            bool is_bgra = (desc.format == AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM);
+            rgba_to_nv12((const uint8_t *)src, src_stride, dst_y, dst_uv, dst_stride, cw, ch, is_bgra);
+            G.ahb_unlock(qi->ahb, NULL);
+            return true;
+        }
+        return false;
+    }
+
+    if (qi->g_fd >= 0 && qi->g_w > 0 && qi->g_h > 0) {
+        struct stat st;
+        if (fstat(qi->g_fd, &st) != 0 || st.st_size <= 0)
+            return false;
+        void *src = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, qi->g_fd, 0);
+        if (src == MAP_FAILED)
+            return false;
+        uint32_t cw = qi->g_w < w ? qi->g_w : w;
+        uint32_t ch = qi->g_h < h ? qi->g_h : h;
+        uint32_t sstride = qi->g_stride_bytes ? qi->g_stride_bytes : cw * 4;
+        if (qi->g_fmt == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 || qi->g_fmt == 0x11) {
+            const uint8_t *sy = (const uint8_t *)src;
+            const uint8_t *suv = sy + (size_t)sstride * qi->g_h;
+            for (uint32_t row = 0; row < ch; row++)
+                memcpy(dst_y + (size_t)row * dst_stride, sy + (size_t)row * sstride, cw);
+            for (uint32_t row = 0; row < ch / 2; row++)
+                memcpy(dst_uv + (size_t)row * dst_stride, suv + (size_t)row * sstride, cw);
+        } else {
+            bool is_bgra = (qi->g_fmt == AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM);
+            rgba_to_nv12((const uint8_t *)src, sstride, dst_y, dst_uv, dst_stride, cw, ch, is_bgra);
+        }
+        munmap(src, (size_t)st.st_size);
+        return true;
+    }
+
+    if (qi->data && qi->len >= (size_t)w * h * 3 / 2) {
+        for (uint32_t row = 0; row < h; row++)
+            memcpy(dst_y + (size_t)row * dst_stride, qi->data + (size_t)row * w, w);
+        const uint8_t *suv = qi->data + (size_t)w * h;
+        for (uint32_t row = 0; row < h / 2; row++)
+            memcpy(dst_uv + (size_t)row * dst_stride, suv + (size_t)row * w, w);
+        return true;
+    }
+    return false;
+}
+
+/* Scan Annex-B bitstream for leading SPS (7) + PPS (8) NAL units */
+static size_t find_h264_csd_end(const uint8_t *buf, size_t len) {
+    size_t pos = 0, csd_end = 0;
+    while (pos + 4 < len) {
+        size_t sc = 0;
+        if (buf[pos] == 0 && buf[pos + 1] == 0 && buf[pos + 2] == 1) sc = 3;
+        else if (buf[pos] == 0 && buf[pos + 1] == 0 && buf[pos + 2] == 0 && buf[pos + 3] == 1) sc = 4;
+        else { pos++; continue; }
+        uint8_t nal_type = buf[pos + sc] & 0x1Fu;
+        size_t next = pos + sc + 1;
+        while (next + 3 < len) {
+            if (buf[next] == 0 && buf[next + 1] == 0 &&
+                (buf[next + 2] == 1 || (buf[next + 2] == 0 && next + 3 < len && buf[next + 3] == 1)))
+                break;
+            next++;
+        }
+        if (next + 3 >= len) next = len;
+        if (nal_type == 7 || nal_type == 8) {
+            csd_end = next;
+            pos = next;
+        } else {
+            break;
+        }
+    }
+    return csd_end;
+}
+
+static void *v4l2_enc_worker(void *arg) {
+    c2_comp_t *c = (c2_comp_t *)arg;
+    int64_t out_frame_idx = 0;
+    bool eos_sent = false;
+
+    while (true) {
+        pthread_mutex_lock(&c->lock);
+        if (c->stop_req) {
+            pthread_mutex_unlock(&c->lock);
+            break;
+        }
+        while (c->q_count > 0) {
+            int slot = -1;
+            for (int i = 0; i < c->out_cnt; i++) {
+                if (!c->out_in_use[i]) { slot = i; break; }
+            }
+            if (slot < 0) break;
+
+            queued_input_t qi = c->q[c->q_head];
+            memset(&c->q[c->q_head], 0, sizeof(queued_input_t));
+            c->q[c->q_head].g_fd = -1;
+            c->q_head = (c->q_head + 1) % 32;
+            c->q_count--;
+            pthread_mutex_unlock(&c->lock);
+
+            bool has_frame = (qi.ahb != NULL || qi.g_fd >= 0 || (qi.data && qi.len > 0));
+            bool filled = has_frame && c->out_map[slot] &&
+                fill_nv12_from_input(c, &qi, (uint8_t *)c->out_map[slot], c->out_len[slot]);
+            if (filled) {
+                struct v4l2_plane pl;
+                struct v4l2_buffer buf;
+                memset(&pl, 0, sizeof(pl));
+                memset(&buf, 0, sizeof(buf));
+                pl.bytesused = c->out_len[slot];
+                buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+                buf.memory = V4L2_MEMORY_MMAP;
+                buf.index = (uint32_t)slot;
+                buf.length = 1;
+                buf.m.planes = &pl;
+                buf.timestamp.tv_sec = qi.timestamp_us / 1000000;
+                buf.timestamp.tv_usec = qi.timestamp_us % 1000000;
+                if (xioctl(c->vfd, VIDIOC_QBUF, &buf) == 0) {
+                    c->out_in_use[slot] = true;
+                    pthread_mutex_lock(&c->lock);
+                    int m = c->ts_map_next;
+                    c->ts_map[m].ts_us = qi.timestamp_us;
+                    c->ts_map[m].frame_index = qi.frame_index;
+                    c->ts_map[m].custom_ordinal = qi.custom_ordinal;
+                    c->ts_map[m].valid = true;
+                    c->ts_map_next = (m + 1) % 32;
+                    pthread_mutex_unlock(&c->lock);
+                }
+            } else if (qi.flags & 2u) {
+                send_enc_work_done(c, qi.frame_index, qi.timestamp_us, qi.custom_ordinal, 2u, false, NULL, 0, NULL, 0);
+                eos_sent = true;
+            }
+            free(qi.data);
+            if (qi.ahb && G.ahb_release) G.ahb_release(qi.ahb);
+            if (qi.g_fd >= 0) close(qi.g_fd);
+
+            if ((qi.flags & 2u) && !eos_sent) {
+                struct v4l2_encoder_cmd ecmd;
+                memset(&ecmd, 0, sizeof(ecmd));
+                ecmd.cmd = V4L2_ENC_CMD_STOP;
+                xioctl(c->vfd, VIDIOC_ENCODER_CMD, &ecmd);
+            }
+            pthread_mutex_lock(&c->lock);
+        }
+        pthread_mutex_unlock(&c->lock);
+
+        struct pollfd pfds[2] = {
+            { .fd = c->vfd, .events = POLLIN | POLLOUT | POLLPRI },
+            { .fd = c->wake_fd, .events = POLLIN },
+        };
+        int pr = poll(pfds, 2, 50);
+        if (pr <= 0) continue;
+
+        if (pfds[1].revents & POLLIN) {
+            uint64_t val = 0;
+            (void)read(c->wake_fd, &val, sizeof(val));
+        }
+
+        if (pfds[0].revents & POLLOUT) {
+            while (true) {
+                struct v4l2_plane pl;
+                struct v4l2_buffer buf;
+                memset(&pl, 0, sizeof(pl));
+                memset(&buf, 0, sizeof(buf));
+                buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+                buf.memory = V4L2_MEMORY_MMAP;
+                buf.length = 1;
+                buf.m.planes = &pl;
+                if (xioctl(c->vfd, VIDIOC_DQBUF, &buf) < 0) break;
+                if ((int)buf.index < c->out_cnt)
+                    c->out_in_use[buf.index] = false;
+            }
+        }
+
+        if (pfds[0].revents & POLLIN) {
+            while (true) {
+                struct v4l2_plane pl;
+                struct v4l2_buffer buf;
+                memset(&pl, 0, sizeof(pl));
+                memset(&buf, 0, sizeof(buf));
+                buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                buf.memory = V4L2_MEMORY_MMAP;
+                buf.length = 1;
+                buf.m.planes = &pl;
+                if (xioctl(c->vfd, VIDIOC_DQBUF, &buf) < 0) break;
+
+                int64_t ts_us = (int64_t)buf.timestamp.tv_sec * 1000000LL + (int64_t)buf.timestamp.tv_usec;
+                int64_t fidx = out_frame_idx++;
+                int64_t cord = 0;
+                pthread_mutex_lock(&c->lock);
+                for (int m = 0; m < 32; m++) {
+                    if (c->ts_map[m].valid && c->ts_map[m].ts_us == ts_us) {
+                        fidx = c->ts_map[m].frame_index;
+                        cord = c->ts_map[m].custom_ordinal;
+                        c->ts_map[m].valid = false;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&c->lock);
+
+                uint32_t b_used = pl.bytesused;
+                uint32_t b_off = pl.data_offset;
+                bool is_last = (buf.flags & V4L2_BUF_FLAG_LAST) != 0;
+                uint32_t out_flags = is_last ? 2u : 0u;
+
+                if (b_used > b_off && (int)buf.index < c->cap_cnt && c->cap_map[buf.index]) {
+                    const uint8_t *bs = (const uint8_t *)c->cap_map[buf.index] + b_off;
+                    size_t bs_len = b_used - b_off;
+                    const uint8_t *csd_ptr = NULL;
+                    size_t csd_len = 0;
+                    if (!c->enc_csd_sent) {
+                        csd_len = find_h264_csd_end(bs, bs_len);
+                        if (csd_len > 0) {
+                            csd_ptr = bs;
+                            c->enc_csd_sent = true;
+                        }
+                    }
+                    bool is_key = ((buf.flags & V4L2_BUF_FLAG_KEYFRAME) != 0) || (csd_len > 0);
+                    if (!is_key) {
+                        size_t scan = bs_len < 128 ? bs_len : 128;
+                        for (size_t k = 0; k + 4 < scan; k++) {
+                            if (bs[k] == 0 && bs[k + 1] == 0 &&
+                                ((bs[k + 2] == 1 && (bs[k + 3] & 0x1Fu) == 5) ||
+                                 (bs[k + 2] == 0 && bs[k + 3] == 1 && (bs[k + 4] & 0x1Fu) == 5))) {
+                                is_key = true;
+                                break;
+                            }
+                        }
+                    }
+                    send_enc_work_done(c, fidx, ts_us, cord, out_flags, is_key, bs, bs_len, csd_ptr, csd_len);
+                    if (is_last) eos_sent = true;
+                } else if (is_last && !eos_sent) {
+                    send_enc_work_done(c, fidx, ts_us, cord, 2u, false, NULL, 0, NULL, 0);
+                    eos_sent = true;
+                }
+
+                if (!is_last) {
+                    memset(&pl, 0, sizeof(pl));
+                    pl.length = c->cap_len[buf.index];
+                    buf.bytesused = 0;
+                    buf.flags = 0;
+                    buf.m.planes = &pl;
+                    xioctl(c->vfd, VIDIOC_QBUF, &buf);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static int32_t v4l2_start_enc(c2_comp_t *c) {
+    if (c->started) return C2_OK;
+    c->vfd = open("/dev/video1", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (c->vfd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: open(/dev/video1) failed errno=%d\n", errno);
+        klog(msg);
+        return C2_BAD_STATE;
+    }
+
+    struct v4l2_format cfmt;
+    memset(&cfmt, 0, sizeof(cfmt));
+    cfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cfmt.fmt.pix_mp.pixelformat = c->def->v4l2_fourcc;
+    cfmt.fmt.pix_mp.width = c->width;
+    cfmt.fmt.pix_mp.height = c->height;
+    cfmt.fmt.pix_mp.num_planes = 1;
+    cfmt.fmt.pix_mp.plane_fmt[0].sizeimage = 2 * 1024 * 1024;
+    if (xioctl(c->vfd, VIDIOC_S_FMT, &cfmt) < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: enc CAP S_FMT(%ux%u) failed errno=%d\n",
+                 c->width, c->height, errno);
+        klog(msg);
+        close(c->vfd); c->vfd = -1;
+        return C2_BAD_VALUE;
+    }
+
+    struct v4l2_format ofmt;
+    memset(&ofmt, 0, sizeof(ofmt));
+    ofmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    ofmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    ofmt.fmt.pix_mp.width = c->width;
+    ofmt.fmt.pix_mp.height = c->height;
+    ofmt.fmt.pix_mp.num_planes = 1;
+    if (xioctl(c->vfd, VIDIOC_S_FMT, &ofmt) < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: enc OUT S_FMT(%ux%u) failed errno=%d\n",
+                 c->width, c->height, errno);
+        klog(msg);
+        close(c->vfd); c->vfd = -1;
+        return C2_BAD_VALUE;
+    }
+    c->coded_w = ofmt.fmt.pix_mp.width;
+    c->coded_h = ofmt.fmt.pix_mp.height;
+    c->stride = ofmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+    if (c->stride < c->width) c->stride = c->coded_w;
+    c->slice_h = c->coded_h;
+
+    struct v4l2_selection sel;
+    memset(&sel, 0, sizeof(sel));
+    sel.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    sel.target = V4L2_SEL_TGT_CROP;
+    sel.r.left = 0;
+    sel.r.top = 0;
+    sel.r.width = c->width;
+    sel.r.height = c->height;
+    xioctl(c->vfd, VIDIOC_S_SELECTION, &sel);
+
+    uint32_t fps_i = (c->fps >= 1.0f && c->fps <= 120.0f) ? (uint32_t)(c->fps + 0.5f) : 30u;
+    struct v4l2_streamparm sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    sp.parm.output.timeperframe.numerator = 1;
+    sp.parm.output.timeperframe.denominator = fps_i;
+    xioctl(c->vfd, VIDIOC_S_PARM, &sp);
+
+    uint32_t gop = fps_i;
+    if (c->sync_interval_us > 0) {
+        uint64_t g = ((uint64_t)c->sync_interval_us * fps_i) / 1000000ULL;
+        if (g >= 1 && g <= 600) gop = (uint32_t)g;
+    }
+    const struct { uint32_t id; int32_t val; } ctrls[] = {
+        { V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR },
+        { V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)(c->bitrate ? c->bitrate : 8000000u) },
+        { V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH },
+        { V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_2 },
+        { V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME },
+        { V4L2_CID_MPEG_VIDEO_GOP_SIZE, (int32_t)gop },
+    };
+    for (size_t i = 0; i < sizeof(ctrls) / sizeof(ctrls[0]); i++) {
+        struct v4l2_control ctrl = { .id = ctrls[i].id, .value = ctrls[i].val };
+        xioctl(c->vfd, VIDIOC_S_CTRL, &ctrl);
+    }
+
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = 8;
+    req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(c->vfd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: enc CAP REQBUFS failed errno=%d\n", errno);
+        klog(msg);
+        close(c->vfd); c->vfd = -1;
+        return C2_NO_MEMORY;
+    }
+    c->out_cnt = (int)(req.count > MAX_V4L2_BUFS ? MAX_V4L2_BUFS : req.count);
+    for (int i = 0; i < c->out_cnt; i++) {
+        struct v4l2_plane pl;
+        struct v4l2_buffer buf;
+        memset(&pl, 0, sizeof(pl));
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = (uint32_t)i;
+        buf.length = 1;
+        buf.m.planes = &pl;
+        if (xioctl(c->vfd, VIDIOC_QUERYBUF, &buf) == 0) {
+            c->out_len[i] = pl.length;
+            c->out_map[i] = mmap(NULL, pl.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                 c->vfd, pl.m.mem_offset);
+            c->out_in_use[i] = false;
+        }
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.count = 8;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(c->vfd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: enc CAP REQBUFS failed errno=%d\n", errno);
+        klog(msg);
+        close(c->vfd); c->vfd = -1;
+        return C2_NO_MEMORY;
+    }
+    c->cap_cnt = (int)(req.count > MAX_V4L2_BUFS ? MAX_V4L2_BUFS : req.count);
+    for (int i = 0; i < c->cap_cnt; i++) {
+        struct v4l2_plane pl;
+        struct v4l2_buffer buf;
+        memset(&pl, 0, sizeof(pl));
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = (uint32_t)i;
+        buf.length = 1;
+        buf.m.planes = &pl;
+        if (xioctl(c->vfd, VIDIOC_QUERYBUF, &buf) == 0) {
+            c->cap_len[i] = pl.length;
+            c->cap_map[i] = mmap(NULL, pl.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                 c->vfd, pl.m.mem_offset);
+            xioctl(c->vfd, VIDIOC_QBUF, &buf);
+        }
+    }
+
+    enum v4l2_buf_type t1 = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    enum v4l2_buf_type t2 = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (xioctl(c->vfd, VIDIOC_STREAMON, &t1) < 0 || xioctl(c->vfd, VIDIOC_STREAMON, &t2) < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: enc STREAMON failed errno=%d\n", errno);
+        klog(msg);
+        close(c->vfd); c->vfd = -1;
+        return C2_BAD_STATE;
+    }
+
+    c->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    c->stop_req = false;
+    c->cap_started = true;
+    c->enc_csd_sent = false;
+    c->started = true;
+    c->thread_running = (pthread_create(&c->thread, NULL, v4l2_enc_worker, c) == 0);
+    {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "<6>sailfish_codec2_hal: started Venus H.264 encoder %ux%u (stride=%u slice=%u br=%u fps=%u)\n",
+                 c->width, c->height, c->stride, c->slice_h, c->bitrate, fps_i);
+        klog(msg);
+    }
+    return C2_OK;
 }
 
 typedef struct {
@@ -2036,6 +2822,17 @@ static const param_desc_t k_supported_params[] = {
     { C2_PARAM_OUT_PROFILE_LEVEL,     0x01, "coded.pl" },
 };
 #define NUM_SUPPORTED_PARAMS ((int32_t)(sizeof(k_supported_params) / sizeof(k_supported_params[0])))
+
+static const param_desc_t k_enc_supported_params[] = {
+    { C2_PARAM_IN_PIC_SIZE,           0x01, "raw.size" },
+    { C2_PARAM_IN_PIXEL_FORMAT,       0x01, "raw.pixel-format" },
+    { C2_PARAM_OUT_MEDIA_TYPE_PORT,   0x01, "output.media-type" },
+    { C2_PARAM_OUT_BITRATE,           0x01, "coded.bitrate" },
+    { C2_PARAM_OUT_FRAME_RATE,        0x01, "coded.frame-rate" },
+    { C2_PARAM_OUT_ENC_PROFILE_LEVEL, 0x01, "coded.pl" },
+    { C2_PARAM_OUT_PICTURE_TYPE,      0x01, "coded.picture-type" },
+};
+#define NUM_ENC_SUPPORTED_PARAMS ((int32_t)(sizeof(k_enc_supported_params) / sizeof(k_enc_supported_params[0])))
 
 static int32_t write_param_desc_elem(AParcel *p, const void *arr, size_t idx) {
     const param_desc_t *d = &((const param_desc_t *)arr)[idx];
@@ -2117,13 +2914,16 @@ static int32_t cfg_on_transact(AIBinder *binder, uint32_t code,
         int32_t start = 0, max_num = 256;
         G.readInt32(in, &start);
         G.readInt32(in, &max_num);
+        bool is_enc = (c && c->def && c->def->kind == C2_KIND_ENCODER);
+        const param_desc_t *tbl = is_enc ? k_enc_supported_params : k_supported_params;
+        int32_t total = is_enc ? NUM_ENC_SUPPORTED_PARAMS : NUM_SUPPORTED_PARAMS;
         if (start < 0) start = 0;
-        if (start > NUM_SUPPORTED_PARAMS) start = NUM_SUPPORTED_PARAMS;
-        int32_t avail = NUM_SUPPORTED_PARAMS - start;
-        int32_t count = (max_num < avail) ? max_num : avail;
-        if (count < 0) count = 0;
+        if (start > total) start = total;
+        int32_t avail = total - start;
+        uint32_t umax = (uint32_t)max_num;
+        int32_t count = (umax < (uint32_t)avail) ? (int32_t)umax : avail;
         write_ok_header(out);
-        G.writeParcelableArray(out, &k_supported_params[start], count, write_param_desc_elem);
+        G.writeParcelableArray(out, &tbl[start], count, write_param_desc_elem);
         return STATUS_OK;
     }
     case CFG_TX_QUERY_SUPPORTED_VALUES: {
@@ -2155,7 +2955,8 @@ static int32_t cfg_on_transact(AIBinder *binder, uint32_t code,
             res = (svq_res_t *)calloc((size_t)qlist.count, sizeof(svq_res_t));
             for (int32_t i = 0; i < qlist.count; i++) {
                 res[i].status = C2_OK;
-                if (qlist.items[i].index == C2_PARAM_OUT_PROFILE_LEVEL) {
+                if (qlist.items[i].index == C2_PARAM_OUT_PROFILE_LEVEL ||
+                    qlist.items[i].index == C2_PARAM_OUT_ENC_PROFILE_LEVEL) {
                     if (qlist.items[i].offset == 8) {
                         if (strcmp(mt, "video/hevc") == 0) {
                             res[i].vals = k_hevc_profs;
@@ -2237,8 +3038,11 @@ static int32_t intf_on_transact(AIBinder *binder, uint32_t code,
 
 /* Parse incoming WorkBundle in IComponent::queue() */
 typedef struct {
-    int tag; /* 0 = nativeBlock (fd), 2 = pooledBlock (BufferStatusMessage) */
+    int tag; /* 0 = nativeBlock (fd), 1 = ahwb (AHardwareBuffer), 2 = pooledBlock */
     int fd;
+    AHardwareBuffer *ahb;
+    uint32_t g_w, g_h, g_stride_bytes, g_fmt;
+    bool has_gralloc;
     int64_t tx_id;
     int32_t buf_id;
     int64_t conn_id;
@@ -2288,13 +3092,37 @@ static int32_t read_bb_elem(const AParcel *p, void *ud, size_t idx) {
             G.readInt32(p, &sz);
             int fd = -1;
             G.readParcelableArray(p, &fd, alloc_dummy, read_fd_elem);
+            i32_vec_t ints = {0};
+            G.readInt32Array(p, &ints, alloc_i32s);
             if (idx < 8) {
                 l->items[idx].tag = 0;
                 l->items[idx].fd = fd;
+                if (ints.data && ints.len >= 6 && (uint32_t)ints.data[0] == 0x53464735u) {
+                    l->items[idx].has_gralloc = true;
+                    l->items[idx].g_w = (uint32_t)ints.data[1];
+                    l->items[idx].g_h = (uint32_t)ints.data[2];
+                    l->items[idx].g_stride_bytes = (uint32_t)ints.data[4];
+                    l->items[idx].g_fmt = (uint32_t)ints.data[5];
+                }
             } else if (fd >= 0) {
                 close(fd);
             }
+            free(ints.data);
             if (sz > 0) G.setDataPosition(p, start + sz);
+        }
+    } else if (tag == 1) { /* ahwb: AHardwareBuffer */
+        int32_t ahb_nn = 0;
+        G.readInt32(p, &ahb_nn);
+        if (ahb_nn && G.ahb_readFromParcel) {
+            AHardwareBuffer *ahb = NULL;
+            if (G.ahb_readFromParcel(p, &ahb) == STATUS_OK && ahb) {
+                if (idx < 8) {
+                    l->items[idx].tag = 1;
+                    l->items[idx].ahb = ahb;
+                } else if (G.ahb_release) {
+                    G.ahb_release(ahb);
+                }
+            }
         }
     } else if (tag == 2) { /* pooledBlock: BufferStatusMessage */
         int32_t msg_nn = 0;
@@ -2501,7 +3329,7 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
         return STATUS_OK;
     }
     case COMP_TX_START: {
-        int32_t r = v4l2_start_dec(c);
+        int32_t r = (c->def->kind == C2_KIND_ENCODER) ? v4l2_start_enc(c) : v4l2_start_dec(c);
         write_ok_header(out);
         (void)r;
         return STATUS_OK;
@@ -2514,10 +3342,17 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
         return STATUS_OK;
     case COMP_TX_DRAIN: {
         if (c->started && c->vfd >= 0) {
-            struct v4l2_decoder_cmd dcmd;
-            memset(&dcmd, 0, sizeof(dcmd));
-            dcmd.cmd = V4L2_DEC_CMD_STOP;
-            xioctl(c->vfd, VIDIOC_DECODER_CMD, &dcmd);
+            if (c->def->kind == C2_KIND_ENCODER) {
+                struct v4l2_encoder_cmd ecmd;
+                memset(&ecmd, 0, sizeof(ecmd));
+                ecmd.cmd = V4L2_ENC_CMD_STOP;
+                xioctl(c->vfd, VIDIOC_ENCODER_CMD, &ecmd);
+            } else {
+                struct v4l2_decoder_cmd dcmd;
+                memset(&dcmd, 0, sizeof(dcmd));
+                dcmd.cmd = V4L2_DEC_CMD_STOP;
+                xioctl(c->vfd, VIDIOC_DECODER_CMD, &dcmd);
+            }
         }
         write_ok_header(out);
         return STATUS_OK;
@@ -2613,20 +3448,33 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
             G.readParcelableArray(in, &bbl, alloc_bb_list, read_bb_elem);
             if (sz > 0) G.setDataPosition(in, start + sz);
 
+            bool is_enc = (c->def->kind == C2_KIND_ENCODER);
             for (int i = 0; i < wl.count; i++) {
                 queued_input_t qi;
                 memset(&qi, 0, sizeof(qi));
+                qi.g_fd = -1;
                 qi.frame_index = wl.items[i].frame_idx;
                 qi.timestamp_us = wl.items[i].ts_us;
                 qi.custom_ordinal = wl.items[i].custom_ord;
                 qi.flags = wl.items[i].flags;
                 if (wl.items[i].has_block && wl.items[i].bb_idx >= 0 &&
                     wl.items[i].bb_idx < bbl.count) {
-                    const parsed_bb_t *bb = &bbl.items[wl.items[i].bb_idx];
-                    if (bb->tag == 0 && bb->fd >= 0) {
-                        copy_fd_range(bb->fd, wl.items[i].has_range,
-                                      wl.items[i].range_off, wl.items[i].range_len,
-                                      &qi.data, &qi.len);
+                    parsed_bb_t *bb = &bbl.items[wl.items[i].bb_idx];
+                    if (bb->tag == 1 && bb->ahb) {
+                        qi.ahb = bb->ahb;
+                        bb->ahb = NULL; /* transfer ownership */
+                    } else if (bb->tag == 0 && bb->fd >= 0) {
+                        if (is_enc && bb->has_gralloc) {
+                            qi.g_fd = dup(bb->fd);
+                            qi.g_w = bb->g_w;
+                            qi.g_h = bb->g_h;
+                            qi.g_stride_bytes = bb->g_stride_bytes;
+                            qi.g_fmt = bb->g_fmt;
+                        } else {
+                            copy_fd_range(bb->fd, wl.items[i].has_range,
+                                          wl.items[i].range_off, wl.items[i].range_len,
+                                          &qi.data, &qi.len);
+                        }
                     } else if (bb->tag == 2 && g_bp2_mgr.ptr && G.bp2_receive) {
                         void *raw_nh = NULL;
                         cxx_sp_t bp_data = { NULL, NULL };
@@ -2638,9 +3486,18 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
                         if (rc == 0 && raw_nh) {
                             const native_handle_t *nh = (const native_handle_t *)raw_nh;
                             if (nh->numFds > 0 && nh->data[0] >= 0) {
-                                copy_fd_range(nh->data[0], wl.items[i].has_range,
-                                              wl.items[i].range_off, wl.items[i].range_len,
-                                              &qi.data, &qi.len);
+                                if (is_enc && nh->numInts >= 6 &&
+                                    (uint32_t)nh->data[nh->numFds] == 0x53464735u) {
+                                    qi.g_fd = dup(nh->data[0]);
+                                    qi.g_w = (uint32_t)nh->data[nh->numFds + 1];
+                                    qi.g_h = (uint32_t)nh->data[nh->numFds + 2];
+                                    qi.g_stride_bytes = (uint32_t)nh->data[nh->numFds + 4];
+                                    qi.g_fmt = (uint32_t)nh->data[nh->numFds + 5];
+                                } else {
+                                    copy_fd_range(nh->data[0], wl.items[i].has_range,
+                                                  wl.items[i].range_off, wl.items[i].range_len,
+                                                  &qi.data, &qi.len);
+                                }
                             }
                         }
                         if (bp_data.ctrl && G.cpp_release_shared)
@@ -2654,6 +3511,8 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
                     c->q_count++;
                 } else {
                     free(qi.data);
+                    if (qi.ahb && G.ahb_release) G.ahb_release(qi.ahb);
+                    if (qi.g_fd >= 0) close(qi.g_fd);
                 }
                 pthread_mutex_unlock(&c->lock);
             }
@@ -2663,6 +3522,7 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
             }
             for (int i = 0; i < bbl.count; i++) {
                 if (bbl.items[i].fd >= 0) close(bbl.items[i].fd);
+                if (bbl.items[i].ahb && G.ahb_release) G.ahb_release(bbl.items[i].ahb);
             }
         }
         write_ok_header(out);
@@ -2706,6 +3566,10 @@ static c2_comp_t *alloc_comp(const codec_def_t *def, AIBinder *listener) {
     c->width = 1280;
     c->height = 720;
     c->max_in_size = 2 * 1024 * 1024;
+    c->bitrate = 8000000;
+    c->fps = 30.0f;
+    c->sync_interval_us = 1000000;
+    for (int i = 0; i < 32; i++) c->q[i].g_fd = -1;
     c->vfd = -1;
     c->wake_fd = -1;
     c->listener = listener;
@@ -2718,21 +3582,33 @@ static c2_comp_t *alloc_comp(const codec_def_t *def, AIBinder *listener) {
 typedef struct {
     int32_t offset;
     int32_t size;
+    int32_t type;   /* C2FieldDescriptor::type_t: INT32=0, UINT32=1, INT64=3, FLOAT=6, STRING=0x100 */
+    int32_t extent; /* 1 for scalar, 0 for flex array/string */
     const char *name;
 } field_desc_t;
 
 static const field_desc_t k_fields_pic_size[] = {
-    { 0, 4, "width" },
-    { 4, 4, "height" },
+    { 0, 4, 1, 1, "width" },
+    { 4, 4, 1, 1, "height" },
 };
 static const field_desc_t k_fields_crop_rect[] = {
-    { 0, 4, "width" },
-    { 4, 4, "height" },
-    { 8, 4, "left" },
-    { 12, 4, "top" },
+    { 0, 4, 1, 1, "width" },
+    { 4, 4, 1, 1, "height" },
+    { 8, 4, 1, 1, "left" },
+    { 12, 4, 1, 1, "top" },
 };
 static const field_desc_t k_fields_u32_val[] = {
-    { 0, 4, "value" },
+    { 0, 4, 1, 1, "value" },
+};
+static const field_desc_t k_fields_float_val[] = {
+    { 0, 4, 6, 1, "value" },
+};
+static const field_desc_t k_fields_string_val[] = {
+    { 0, 1, 0x100, 0, "value" },
+};
+static const field_desc_t k_fields_profile_level[] = {
+    { 0, 4, 1, 1, "profile" },
+    { 4, 4, 1, 1, "level" },
 };
 
 static int32_t write_field_desc_elem(AParcel *p, const void *arr, size_t idx) {
@@ -2745,9 +3621,9 @@ static int32_t write_field_desc_elem(AParcel *p, const void *arr, size_t idx) {
     G.writeInt32(p, f->offset);
     G.writeInt32(p, f->size);
     p_end(p, fs);
-    G.writeInt32(p, 1); /* length = 1 (scalar) */
-    G.writeInt32(p, 1); /* type = UINT32 (1) */
-    G.writeInt32(p, 0); /* structType = 0 */
+    G.writeInt32(p, f->type);   /* type (+0x08) */
+    G.writeInt32(p, 0);         /* structType (+0x0c) */
+    G.writeInt32(p, f->extent); /* extent (+0x10) */
     G.writeString(p, f->name, (int32_t)strlen(f->name));
     G.writeParcelableArray(p, g_empty_buf, 0, write_empty_parcelable_elem); /* namedValues */
     p_end(p, s);
@@ -2765,6 +3641,15 @@ static int32_t write_struct_desc_elem(AParcel *p, const void *arr, size_t idx) {
     } else if (base == 0x1801u) {
         fields = k_fields_crop_rect;
         nfields = 4;
+    } else if (base == 0x2000u) {
+        fields = k_fields_float_val;
+        nfields = 1;
+    } else if (base == 0x080Cu) {
+        fields = k_fields_string_val;
+        nfields = 1;
+    } else if (base == 0x0808u) {
+        fields = k_fields_profile_level;
+        nfields = 2;
     }
     G.writeInt32(p, 1); /* non-null StructDescriptor */
     int32_t s = p_begin(p);
@@ -2803,7 +3688,10 @@ static int32_t store_on_transact(AIBinder *binder, uint32_t code,
         G.readString(in, &nm, alloc_str);
         const codec_def_t *d = find_codec(nm.str);
         free(nm.str);
-        if (!d) return -ENOENT;
+        if (!d) {
+            write_c2_err_header(out, C2_NOT_FOUND);
+            return STATUS_OK;
+        }
         c2_comp_t *c = alloc_comp(d, NULL);
         AIBinder *intf = G.AIBinder_new(g_cls_intf, c);
         G.markVintfStability(intf);
@@ -2824,7 +3712,8 @@ static int32_t store_on_transact(AIBinder *binder, uint32_t code,
         free(nm.str);
         if (!d) {
             if (listener) G.AIBinder_decStrong(listener);
-            return -ENOENT;
+            write_c2_err_header(out, C2_NOT_FOUND);
+            return STATUS_OK;
         }
         if (listener) G.associateClass(listener, g_cls_listener);
         c2_comp_t *c = alloc_comp(d, listener);
@@ -2857,8 +3746,9 @@ static int32_t store_on_transact(AIBinder *binder, uint32_t code,
         return STATUS_OK;
     }
     case STORE_TX_CREATE_INPUT_SURFACE:
-        write_ok_header(out);
-        G.writeStrongBinder(out, NULL);
+        /* Venus HAL is decode-only; return C2_OMITTED so Codec2Client falls back
+         * cleanly to media.swcodec (IComponentStore/software) for Screen Record. */
+        write_c2_err_header(out, C2_OMITTED);
         return STATUS_OK;
     case STORE_TX_COPY_BUFFER:
         write_ok_header(out);
@@ -2910,6 +3800,7 @@ int main(void) {
     LOAD_SYM(hb, transact, "AIBinder_transact");
     LOAD_SYM(hb, AParcel_delete, "AParcel_delete");
     LOAD_SYM(hb, AStatus_newOk, "AStatus_newOk");
+    LOAD_SYM(hb, AStatus_fromServiceSpecificError, "AStatus_fromServiceSpecificError");
     LOAD_SYM(hb, AStatus_delete, "AStatus_delete");
     LOAD_SYM(hb, writeStatusHeader, "AParcel_writeStatusHeader");
     LOAD_SYM(hb, writeInt32, "AParcel_writeInt32");
@@ -2942,6 +3833,7 @@ int main(void) {
         *(void **)(&G.ahb_release) = dlsym(hnw, "AHardwareBuffer_release");
         *(void **)(&G.ahb_describe) = dlsym(hnw, "AHardwareBuffer_describe");
         *(void **)(&G.ahb_getNativeHandle) = dlsym(hnw, "AHardwareBuffer_getNativeHandle");
+        *(void **)(&G.ahb_lock) = dlsym(hnw, "AHardwareBuffer_lock");
         *(void **)(&G.ahb_lockPlanes) = dlsym(hnw, "AHardwareBuffer_lockPlanes");
         *(void **)(&G.ahb_unlock) = dlsym(hnw, "AHardwareBuffer_unlock");
         *(void **)(&G.ahb_writeToParcel) = dlsym(hnw, "AHardwareBuffer_writeToParcel");

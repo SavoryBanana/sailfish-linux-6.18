@@ -585,6 +585,8 @@ static void overlay_prop_file(const char *src, const char *tmp, const char *fall
         fputs("bluetooth.profile.avrcp.target.enabled=true\n", out);
         /* Enable AIDL Codec2 HAL selection so MediaCodecList discovers our Venus V4L2 IComponentStore/default */
         fputs("media.c2.hal.selection=aidl\n", out);
+        /* Use Codec2 AIDL GraphicBufferSource for Screen Record / MediaRecorder (no legacy OMX) */
+        fputs("debug.stagefright.c2inputsurface=-1\n", out);
         fputs("bluetooth.profile.hfp.ag.enabled=true\n", out);
         fputs("bluetooth.profile.hid.host.enabled=true\n", out);
         fputs("bluetooth.profile.hid.device.enabled=true\n", out);
@@ -3046,6 +3048,18 @@ static bool prepare_android_rootfs(bool for_shell) {
             "            <Feature name=\"adaptive-playback\" />\n"
             "        </MediaCodec>\n"
             "    </Decoders>\n"
+            "    <Encoders>\n"
+            "        <MediaCodec name=\"c2.qcom.avc.encoder\" type=\"video/avc\" rank=\"16\">\n"
+            "            <Alias name=\"OMX.qcom.video.encoder.avc\" />\n"
+            "            <Limit name=\"size\" min=\"96x96\" max=\"1920x1920\" />\n"
+            "            <Limit name=\"alignment\" value=\"2x2\" />\n"
+            "            <Limit name=\"block-size\" value=\"16x16\" />\n"
+            "            <Limit name=\"frame-rate\" range=\"1-60\" />\n"
+            "            <Limit name=\"bitrate\" range=\"1-20000000\" />\n"
+            "            <Limit name=\"concurrent-instances\" max=\"4\" />\n"
+            "            <Feature name=\"can-swap-width-height\" value=\"true\" />\n"
+            "        </MediaCodec>\n"
+            "    </Encoders>\n"
             "</MediaCodecs>\n";
         unlink("/tmp/sailfish_media_codecs.xml");
         write_file_str("/tmp/sailfish_media_codecs.xml", media_codecs_xml);
