@@ -993,10 +993,10 @@ static int32_t mdm_on_transact(AIBinder *b, uint32_t code, const AParcel *in, AP
     case MDM_TX_GET_ACTIVITY: {
         AParcel *p = NULL;
         if (prep_tx(cb, &p, "getModemActivityInfoResp")) {
-            wr_resp_info(p, serial, RADIO_ERROR_REQUEST_NOT_SUPPORTED);
+            wr_resp_info(p, serial, RADIO_ERROR_NONE);
             int32_t s = parcelable_begin(p);
-            g_ndk.writeInt32(p, 0);
-            g_ndk.writeInt32(p, 0);
+            g_ndk.writeInt32(p, 0); /* sleepModeTimeMs */
+            g_ndk.writeInt32(p, 0); /* idleModeTimeMs */
             g_ndk.writeInt32(p, 0); /* ActivityStatsTechSpecificInfo[0] */
             parcelable_end(p, s);
             send_oneway(cb, MDM_RSP_GET_ACTIVITY, p);
