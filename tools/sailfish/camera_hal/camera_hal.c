@@ -392,8 +392,8 @@ static void build_characteristics_blob(int cam_id) {
     };
     int32_t orient = is_rear ? 90 : 270;
 
-    int32_t active_array[4] = { 0, 0, is_rear ? 2024 : 1640, is_rear ? 1138 : 922 };
-    int32_t pixel_array[2] = { is_rear ? 2024 : 1640, is_rear ? 1138 : 922 };
+    int32_t active_array[4] = { 0, 0, is_rear ? 4048 : 3280, is_rear ? 3044 : 2464 };
+    int32_t pixel_array[2] = { is_rear ? 4048 : 3280, is_rear ? 3044 : 2464 };
     float phys_size[2] = { is_rear ? 6.28f : 4.59f, is_rear ? 4.71f : 3.44f };
     float focal_len = is_rear ? 4.67f : 2.77f;
     float aperture = is_rear ? 2.0f : 2.4f;
@@ -423,7 +423,7 @@ static void build_characteristics_blob(int cam_id) {
     float min_focus_dist = 0.0f;
     int32_t max_latency = ACAMERA_SYNC_MAX_LATENCY_PER_FRAME_CONTROL;
     int32_t jpeg_thumb_sizes[4] = { 0, 0, 320, 240 };
-    int32_t jpeg_max_size = 4 * 1024 * 1024;
+    int32_t jpeg_max_size = 16 * 1024 * 1024;
     int32_t white_level = 1023;
     int32_t black_level[4] = { 64, 64, 64, 64 };
     uint8_t cfa = is_rear ? ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR
@@ -450,65 +450,83 @@ static void build_characteristics_blob(int cam_id) {
     };
 
     int32_t rear_cfgs[] = {
-        HAL_FMT_RAW16_VAL,         2024, 1138, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_RAW16_VAL,         4048, 3044, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_IMPL_DEFINED_VAL,  1920, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_YCBCR_420_888_VAL, 1920, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_BLOB_VAL,          4048, 3044, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_BLOB_VAL,          1920, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_BLOB_VAL,          1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_BLOB_VAL,           640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
     };
     int32_t front_cfgs[] = {
-        HAL_FMT_RAW16_VAL,         1640,  922, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_RAW16_VAL,         3280, 2464, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
+        HAL_FMT_BLOB_VAL,          3280, 2464, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_BLOB_VAL,          1280,  720, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
         HAL_FMT_BLOB_VAL,           640,  480, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
     };
     int64_t rear_min_durs[] = {
-        HAL_FMT_RAW16_VAL,         2024, 1138, 33333333LL,
+        HAL_FMT_RAW16_VAL,         4048, 3044, 33333333LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1920, 1080, 33333333LL,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, 33333333LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, 33333333LL,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, 33333333LL,
         HAL_FMT_YCBCR_420_888_VAL, 1920, 1080, 33333333LL,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, 33333333LL,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, 33333333LL,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, 33333333LL,
+        HAL_FMT_BLOB_VAL,          4048, 3044, 33333333LL,
         HAL_FMT_BLOB_VAL,          1920, 1080, 33333333LL,
         HAL_FMT_BLOB_VAL,          1280,  720, 33333333LL,
         HAL_FMT_BLOB_VAL,           640,  480, 33333333LL,
     };
     int64_t front_min_durs[] = {
-        HAL_FMT_RAW16_VAL,         1640,  922, 33333333LL,
+        HAL_FMT_RAW16_VAL,         3280, 2464, 33333333LL,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, 33333333LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, 33333333LL,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, 33333333LL,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, 33333333LL,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, 33333333LL,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, 33333333LL,
+        HAL_FMT_BLOB_VAL,          3280, 2464, 33333333LL,
         HAL_FMT_BLOB_VAL,          1280,  720, 33333333LL,
         HAL_FMT_BLOB_VAL,           640,  480, 33333333LL,
     };
     int64_t rear_stalls[] = {
-        HAL_FMT_RAW16_VAL,         2024, 1138, 0LL,
+        HAL_FMT_RAW16_VAL,         4048, 3044, 0LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1920, 1080, 0LL,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, 0LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, 0LL,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, 0LL,
         HAL_FMT_YCBCR_420_888_VAL, 1920, 1080, 0LL,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, 0LL,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, 0LL,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, 0LL,
+        HAL_FMT_BLOB_VAL,          4048, 3044, 200000000LL,
         HAL_FMT_BLOB_VAL,          1920, 1080, 100000000LL,
         HAL_FMT_BLOB_VAL,          1280,  720, 100000000LL,
         HAL_FMT_BLOB_VAL,           640,  480, 100000000LL,
     };
     int64_t front_stalls[] = {
-        HAL_FMT_RAW16_VAL,         1640,  922, 0LL,
+        HAL_FMT_RAW16_VAL,         3280, 2464, 0LL,
+        HAL_FMT_IMPL_DEFINED_VAL,  1440, 1080, 0LL,
         HAL_FMT_IMPL_DEFINED_VAL,  1280,  720, 0LL,
         HAL_FMT_IMPL_DEFINED_VAL,   640,  480, 0LL,
+        HAL_FMT_YCBCR_420_888_VAL, 1440, 1080, 0LL,
         HAL_FMT_YCBCR_420_888_VAL, 1280,  720, 0LL,
         HAL_FMT_YCBCR_420_888_VAL,  640,  480, 0LL,
+        HAL_FMT_BLOB_VAL,          3280, 2464, 200000000LL,
         HAL_FMT_BLOB_VAL,          1280,  720, 100000000LL,
         HAL_FMT_BLOB_VAL,           640,  480, 100000000LL,
     };
@@ -1092,10 +1110,16 @@ static void *session_worker(void *arg) {
         if (s->vcam)
             s->isp.dig_gain = v4l2_cam_get_dig_gain(s->vcam);
         s->isp.zoom_ratio = req.zoom_ratio >= 1.0f ? req.zoom_ratio : 1.0f;
-        s->isp.crop_x = req.crop[0] > 0 ? (uint32_t)req.crop[0] : 0;
-        s->isp.crop_y = req.crop[1] > 0 ? (uint32_t)req.crop[1] : 0;
-        s->isp.crop_w = req.crop[2] > 0 ? (uint32_t)req.crop[2] : 0;
-        s->isp.crop_h = req.crop[3] > 0 ? (uint32_t)req.crop[3] : 0;
+        uint32_t act_w = (s->cam_id == 0) ? 4048u : 3280u;
+        uint32_t act_h = (s->cam_id == 0) ? 3044u : 2464u;
+        if (req.crop[2] > 0 && req.crop[3] > 0 && rw > 0 && rh > 0) {
+            s->isp.crop_x = (uint32_t)(((uint64_t)(req.crop[0] > 0 ? req.crop[0] : 0) * rw) / act_w);
+            s->isp.crop_y = (uint32_t)(((uint64_t)(req.crop[1] > 0 ? req.crop[1] : 0) * rh) / act_h);
+            s->isp.crop_w = (uint32_t)(((uint64_t)req.crop[2] * rw) / act_w);
+            s->isp.crop_h = (uint32_t)(((uint64_t)req.crop[3] * rh) / act_h);
+        } else {
+            s->isp.crop_x = s->isp.crop_y = s->isp.crop_w = s->isp.crop_h = 0;
+        }
 
         pthread_mutex_lock(&s->lock);
         for (int i = 0; i < req.num_bufs; i++) {
@@ -1276,7 +1300,7 @@ static int32_t handle_default_request_settings(cam_session_t *s, const AParcel *
     int32_t fps[2] = { 15, 30 };
     uint8_t jpeg_q = 90;
     float zoom = 1.0f;
-    int32_t crop[4] = { 0, 0, s->cam_id == 0 ? 2024 : 1640, s->cam_id == 0 ? 1138 : 922 };
+    int32_t crop[4] = { 0, 0, s->cam_id == 0 ? 4048 : 3280, s->cam_id == 0 ? 3044 : 2464 };
     int32_t ae_comp = 0;
     uint8_t ae_lock = ACAMERA_CONTROL_AE_LOCK_OFF;
     uint8_t awb_lock = ACAMERA_CONTROL_AWB_LOCK_OFF;
