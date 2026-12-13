@@ -231,6 +231,8 @@ struct smbb_charger {
 	struct mutex fg_mem_lock;
 	u8 fg_dig_major;
 	bool fg_sram_inited;
+	int therm_chg_state;
+	unsigned int base_usbin_imax;
 };
 
 static const unsigned int smbb_usb_extcon_cable[] = {
@@ -1195,6 +1197,44 @@ static int smbchg_enable_charging(struct smbb_charger *chg)
 	return rc;
 }
 
+/*
+ * Battery thermal charging protection (hysteresis prevents chattering).
+ * IMPORTANT: Always keep USB input current limit (USB_IL_CFG) at full 1500 mA
+ * so VSYS stays powered off USB without brownout/UVLO sag on aged batteries;
+ * only throttle battery fast-charge current (SMBCHG_CHGR_FCC_CFG):
+ *   state 0 (normal, < 40C): FCC = 1500 mA (idx 12)
+ *   state 1 (warm,  >= 42C): FCC =  500 mA (idx  2)
+ *   state 2 (hot,   >= 45C): FCC =  300 mA (idx  0)
+ */
+static void smbchg_update_thermal_charging(struct smbb_charger *chg, int temp_decidegc)
+{
+	static const unsigned int fcc_idx_by_state[] = { 12, 2, 0 };
+	static const unsigned int fcc_ma_by_state[]  = { 1500, 500, 300 };
+	int next = chg->therm_chg_state;
+
+	if (!chg->is_smbchg || !chg->fg_sram_inited)
+		return;
+
+	if (temp_decidegc >= 450)
+		next = 2;
+	else if (temp_decidegc >= 420 && next < 2)
+		next = 1;
+	else if (next == 2 && temp_decidegc <= 430)
+		next = (temp_decidegc <= 400) ? 0 : 1;
+	else if (next == 1 && temp_decidegc <= 400)
+		next = 0;
+
+	if (next == chg->therm_chg_state)
+		return;
+
+	smbchg_sec_update_bits(chg, SMBCHG_CHGR_FCC_CFG,
+			       SMBCHG_FCC_MASK, fcc_idx_by_state[next]);
+	dev_info(chg->dev, "smbchg: battery %d.%dC — FCC set to %umA (USB ICL unchanged)\n",
+		 temp_decidegc / 10, abs(temp_decidegc % 10), fcc_ma_by_state[next]);
+
+	chg->therm_chg_state = next;
+}
+
 static int smbchg_get_batt_health(struct smbb_charger *chg)
 {
 	/*
@@ -1718,10 +1758,12 @@ static int smbb_battery_get_property(struct power_supply *psy,
 		int temp = 250;
 
 		if (chg->is_smbchg && !fg_read_batt_temp_decidegc(chg, &temp) &&
-		    temp > -600 && temp < 1500)
+		    temp > -600 && temp < 1500) {
 			val->intval = temp;
-		else
+			smbchg_update_thermal_charging(chg, temp);
+		} else {
 			val->intval = 250;
+		}
 		rc = 0;
 		break;
 	}
