@@ -3,6 +3,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -10,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -73,6 +77,7 @@ enum {
 
 /* android.hardware.power.Mode */
 enum {
+    MODE_DOUBLE_TAP_TO_WAKE = 0,
     MODE_LAUNCH = 5,
     MODE_EXPENSIVE_RENDERING = 6,
     MODE_INTERACTIVE = 7,
@@ -90,6 +95,7 @@ static const int64_t SUPPORTED_BOOSTS_MASK =
     (1LL << BOOST_DISPLAY_UPDATE_IMMINENT);
 
 static const int64_t SUPPORTED_MODES_MASK =
+    (1LL << MODE_DOUBLE_TAP_TO_WAKE) |
     (1LL << MODE_LAUNCH) |
     (1LL << MODE_EXPENSIVE_RENDERING) |
     (1LL << MODE_INTERACTIVE) |
@@ -218,6 +224,7 @@ static struct {
     bool has_uclamp_fg;
     bool interactive;
     bool display_inactive;
+    bool dt2w_enabled;
     bool expensive_rendering;
     int64_t boost_until_ns;
     int64_t launch_until_ns;
@@ -225,6 +232,7 @@ static struct {
 } g_pwr = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .interactive = true,
+    .dt2w_enabled = true,
     .active_profile = -1,
 };
 
@@ -414,6 +422,9 @@ static void handle_set_mode(int32_t mode_type, bool enabled) {
     int64_t now = mono_ns();
     pthread_mutex_lock(&g_pwr.lock);
     switch (mode_type) {
+    case MODE_DOUBLE_TAP_TO_WAKE:
+        g_pwr.dt2w_enabled = enabled;
+        break;
     case MODE_LAUNCH:
         g_pwr.launch_until_ns = enabled ? (now + 5000000000LL) : 0;
         break;
@@ -860,6 +871,235 @@ static int32_t ipower_on_transact(AIBinder *binder, uint32_t code,
     }
 }
 
+/* ---------------- Double-Tap to Wake (DT2W) & Status-Bar Sleep (DT2S) ---------------- */
+static int create_uinput_key_dev(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 ||
+        ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP) < 0 ||
+        ioctl(fd, UI_SET_KEYBIT, KEY_POWER) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    struct uinput_setup usetup;
+    memset(&usetup, 0, sizeof(usetup));
+    usetup.id.bustype = BUS_VIRTUAL;
+    usetup.id.vendor = 0x18d1;
+    usetup.id.product = 0x4ee7;
+    snprintf(usetup.name, sizeof(usetup.name), "sailfish_dt2w");
+
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 ||
+        ioctl(fd, UI_DEV_CREATE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int find_pwrkey_fd(void) {
+    for (int i = 0; i < 16; i++) {
+        char path[64], name[128];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        memset(name, 0, sizeof(name));
+        (void)ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        unsigned long keybits[(KEY_MAX + 63) / 64];
+        memset(keybits, 0, sizeof(keybits));
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0) {
+            bool has_pwr = (keybits[KEY_POWER / 64] & (1UL << (KEY_POWER % 64))) != 0;
+            if (has_pwr && (strstr(name, "pwrkey") || strstr(name, "pon") || strstr(name, "power"))) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "<6>sailfish_power_hal: using %s (%s) for DT2W/DT2S\n", path, name);
+                kmsg_log(msg);
+                return fd;
+            }
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static void emit_uinput_key(int ufd, uint16_t code) {
+    if (ufd < 0) return;
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+
+    ev.type = EV_KEY; ev.code = code; ev.value = 1;
+    (void)write(ufd, &ev, sizeof(ev));
+    ev.type = EV_SYN; ev.code = SYN_REPORT; ev.value = 0;
+    (void)write(ufd, &ev, sizeof(ev));
+
+    usleep(15000);
+
+    ev.type = EV_KEY; ev.code = code; ev.value = 0;
+    (void)write(ufd, &ev, sizeof(ev));
+    ev.type = EV_SYN; ev.code = SYN_REPORT; ev.value = 0;
+    (void)write(ufd, &ev, sizeof(ev));
+}
+
+static int find_touchscreen_fd(int *out_max_x, int *out_max_y) {
+    for (int i = 0; i < 16; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        unsigned long absbits[(ABS_MAX + 63) / 64];
+        memset(absbits, 0, sizeof(absbits));
+        if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) >= 0) {
+            bool has_x = (absbits[ABS_MT_POSITION_X / 64] & (1UL << (ABS_MT_POSITION_X % 64))) != 0;
+            bool has_y = (absbits[ABS_MT_POSITION_Y / 64] & (1UL << (ABS_MT_POSITION_Y % 64))) != 0;
+            if (has_x && has_y) {
+                struct input_absinfo ax, ay;
+                memset(&ax, 0, sizeof(ax));
+                memset(&ay, 0, sizeof(ay));
+                (void)ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax);
+                (void)ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay);
+                *out_max_x = (ax.maximum > 0) ? ax.maximum : 1080;
+                *out_max_y = (ay.maximum > 0) ? ay.maximum : 1920;
+                return fd;
+            }
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static void *dt2w_worker_fn(void *arg) {
+    (void)arg;
+    int max_x = 1080, max_y = 1920;
+    int tfd = -1;
+    for (int tries = 0; tries < 40 && tfd < 0; tries++) {
+        tfd = find_touchscreen_fd(&max_x, &max_y);
+        if (tfd < 0) usleep(250000);
+    }
+    if (tfd < 0) {
+        kmsg_log("<4>sailfish_power_hal: DT2W/DT2S touchscreen not found\n");
+        return NULL;
+    }
+
+    int ufd = find_pwrkey_fd();
+    if (ufd < 0)
+        ufd = create_uinput_key_dev();
+    if (ufd < 0) {
+        kmsg_log("<4>sailfish_power_hal: DT2W/DT2S key injection init failed\n");
+        close(tfd);
+        return NULL;
+    }
+
+    int status_bar_y = max_y / 19; /* top ~100 px on 1920p (status bar) */
+    int max_move = max_x / 14;     /* ~77 px jitter tolerance */
+    int max_dist = max_x / 7;      /* ~154 px max distance between 2 taps */
+
+    char init_msg[160];
+    snprintf(init_msg, sizeof(init_msg),
+             "<6>sailfish_power_hal: DT2W + status-bar DT2S active (touch %dx%d sb_y=%d)\n",
+             max_x, max_y, status_bar_y);
+    kmsg_log(init_msg);
+
+    int slot = 0;
+    uint32_t active_mask = 0;
+    int cur_x = 0, cur_y = 0;
+    int down_x = 0, down_y = 0;
+    int64_t down_ns = 0;
+    bool pending_down = false, pending_up = false;
+    bool moved = false, multi_touch = false;
+
+    int last_x = 0, last_y = 0;
+    int64_t last_tap_ns = 0;
+    int64_t last_trigger_ns = 0;
+
+    struct pollfd pfd = { .fd = tfd, .events = POLLIN };
+    struct input_event evs[32];
+
+    for (;;) {
+        int pr = poll(&pfd, 1, -1);
+        if (pr <= 0) continue;
+        ssize_t n = read(tfd, evs, sizeof(evs));
+        if (n <= 0) continue;
+        int cnt = (int)(n / sizeof(struct input_event));
+
+        for (int i = 0; i < cnt; i++) {
+            const struct input_event *e = &evs[i];
+            if (e->type == EV_ABS) {
+                if (e->code == ABS_MT_SLOT) {
+                    slot = e->value;
+                } else if (e->code == ABS_MT_TRACKING_ID) {
+                    if (slot >= 0 && slot < 32) {
+                        if (e->value >= 0) {
+                            active_mask |= (1u << slot);
+                            if (slot == 0) pending_down = true;
+                            else multi_touch = true;
+                        } else {
+                            active_mask &= ~(1u << slot);
+                            if (slot == 0) pending_up = true;
+                        }
+                    }
+                } else if (slot == 0) {
+                    if (e->code == ABS_MT_POSITION_X) cur_x = e->value;
+                    else if (e->code == ABS_MT_POSITION_Y) cur_y = e->value;
+                }
+            } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                int64_t now = mono_ns();
+                if (pending_down) {
+                    down_ns = now;
+                    down_x = cur_x;
+                    down_y = cur_y;
+                    moved = false;
+                    multi_touch = (__builtin_popcount(active_mask) > 1);
+                    pending_down = false;
+                } else if (active_mask & 1u) {
+                    if (abs(cur_x - down_x) > max_move || abs(cur_y - down_y) > max_move)
+                        moved = true;
+                }
+
+                if (pending_up) {
+                    pending_up = false;
+                    int64_t dur_ms = (now - down_ns) / 1000000LL;
+                    if (!moved && !multi_touch && dur_ms >= 5 && dur_ms <= 260) {
+                        int64_t gap_ms = (last_tap_ns > 0) ? ((now - last_tap_ns) / 1000000LL) : 9999;
+                        bool paired = (gap_ms >= 40 && gap_ms <= 420 &&
+                                       abs(cur_x - last_x) <= max_dist &&
+                                       abs(cur_y - last_y) <= max_dist);
+                        if (paired && (now - last_trigger_ns) > 650000000LL) {
+                            pthread_mutex_lock(&g_pwr.lock);
+                            bool screen_off = (!g_pwr.interactive || g_pwr.display_inactive);
+                            bool dt2w_on = g_pwr.dt2w_enabled;
+                            pthread_mutex_unlock(&g_pwr.lock);
+
+                            if (screen_off && dt2w_on) {
+                                emit_uinput_key(ufd, KEY_POWER);
+                                kmsg_log("<6>sailfish_power_hal: DT2W wake\n");
+                                last_tap_ns = 0;
+                                last_trigger_ns = now;
+                            } else if (!screen_off && cur_y <= status_bar_y && last_y <= status_bar_y) {
+                                emit_uinput_key(ufd, KEY_POWER);
+                                kmsg_log("<6>sailfish_power_hal: DT2S sleep (status bar)\n");
+                                last_tap_ns = 0;
+                                last_trigger_ns = now;
+                            } else {
+                                last_tap_ns = now;
+                                last_x = cur_x;
+                                last_y = cur_y;
+                            }
+                        } else {
+                            last_tap_ns = now;
+                            last_x = cur_x;
+                            last_y = cur_y;
+                        }
+                    } else {
+                        last_tap_ns = 0;
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
 int main(void) {
     void *lib = dlopen("/system/lib64/libbinder_ndk.so", RTLD_NOW);
     if (!lib || !resolve_ndk(lib)) {
@@ -878,6 +1118,11 @@ int main(void) {
     pthread_t worker;
     if (pthread_create(&worker, NULL, power_worker_fn, NULL) == 0) {
         pthread_detach(worker);
+    }
+
+    pthread_t dt2w_worker;
+    if (pthread_create(&dt2w_worker, NULL, dt2w_worker_fn, NULL) == 0) {
+        pthread_detach(dt2w_worker);
     }
 
     g_sess_class = g_ndk.Class_define(ISESS_DESC, isess_on_create,
