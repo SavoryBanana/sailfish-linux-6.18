@@ -472,6 +472,10 @@ static void encode_plane_layouts(meta_writer_t *w, const sailfish_gralloc_ints_t
         mw_plane_component(w, COMP_B, 20, 10);
         mw_plane_component(w, COMP_A, 30, 2);
         break;
+    case HAL_FMT_RAW16:
+        mw_i64(w, 1);
+        mw_plane_component(w, (1LL << 32) /* RAW */, 0, 16);
+        break;
     case HAL_FMT_R_8:
     case HAL_FMT_BLOB:
         mw_i64(w, 1);

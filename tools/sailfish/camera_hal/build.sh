@@ -6,8 +6,10 @@ SAILFISH_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$SAILFISH_DIR/../.." && pwd)"
 CC="$REPO_ROOT/mesa/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
 
-"$CC" -Os -s -pie -fPIE -Wall -Wextra -Werror \
+"$CC" -O2 -s -pie -fPIE -Wall -Wextra -Werror \
     -Wl,--as-needed \
     -o "$SCRIPT_DIR/camera_hal" \
     "$SCRIPT_DIR/camera_hal.c" \
-    -ldl
+    "$SCRIPT_DIR/v4l2_cam.c" \
+    "$SCRIPT_DIR/soft_isp.c" \
+    -ldl -lm

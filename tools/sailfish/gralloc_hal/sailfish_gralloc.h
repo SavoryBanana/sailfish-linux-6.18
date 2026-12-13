@@ -13,6 +13,7 @@ enum {
     HAL_FMT_RGB_565              = 4,
     HAL_FMT_BGRA_8888            = 5,
     HAL_FMT_RGBA_FP16            = 22,
+    HAL_FMT_RAW16                = 32,
     HAL_FMT_BLOB                 = 33,
     HAL_FMT_IMPLEMENTATION_DEF   = 34,
     HAL_FMT_YCBCR_420_888        = 35,
@@ -107,6 +108,8 @@ static inline uint32_t sailfish_format_info(uint32_t req_fmt, uint32_t *out_reso
         fourcc = FOURCC_CODE('A', 'B', '4', 'H'); bpp = 8; break;
     case HAL_FMT_RGBA_1010102:
         fourcc = FOURCC_CODE('A', 'B', '3', '0'); bpp = 4; break;
+    case HAL_FMT_RAW16:
+        fourcc = FOURCC_CODE('R', '1', '6', ' '); bpp = 2; break;
     case HAL_FMT_R_8:
     case HAL_FMT_BLOB:
         fourcc = FOURCC_CODE('R', '8', ' ', ' '); bpp = 1; break;
