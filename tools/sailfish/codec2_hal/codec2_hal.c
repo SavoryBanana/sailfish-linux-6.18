@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <pthread.h>
@@ -16,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MFD_CLOEXEC
@@ -163,6 +165,7 @@ enum {
 
     /* IGraphicBufferAllocator V3 transaction codes */
     IGBA_TX_ALLOCATE = 1,
+    IGBA_TX_DEALLOCATE = 2,
 
     /* C2PlatformAllocatorStore IDs */
     C2_ALLOCATOR_BLOB = 16,
@@ -293,6 +296,7 @@ static struct {
     int (*ahb_unlock)(AHardwareBuffer *, int32_t *);
     int32_t (*ahb_writeToParcel)(const AHardwareBuffer *, AParcel *);
     int32_t (*ahb_readFromParcel)(const AParcel *, AHardwareBuffer **);
+    int (*ahb_getId)(const AHardwareBuffer *, uint64_t *);
 
     /* libstagefright_aidl_bufferpool2.so + android.hardware.media.bufferpool2-V2-ndk.so + libc++.so */
     void *bp2_get_instance_fn;
@@ -588,6 +592,10 @@ typedef struct {
     int32_t id;
     uint32_t width;
     uint32_t height;
+    int32_t sps_crop_right;  /* H.264 SPS frame_cropping right/bottom (luma px), -1 = unknown */
+    int32_t sps_crop_bottom;
+    uint32_t vp9_w;          /* VP9 uncompressed keyframe visible dimensions, 0 = unknown */
+    uint32_t vp9_h;
     uint32_t coded_w;
     uint32_t coded_h;
     uint32_t stride;
@@ -604,6 +612,10 @@ typedef struct {
     bool flush_req;
     bool cap_started;
     bool config_dirty;
+    bool eos_pending;
+    int64_t eos_fidx;
+    int64_t eos_ts;
+    int64_t eos_cust;
 
     void *out_map[MAX_V4L2_BUFS];
     uint32_t out_len[MAX_V4L2_BUFS];
@@ -725,13 +737,13 @@ static int32_t build_query_params(c2_comp_t *c, const int32_t *indices, int32_t 
             append_c2_u32(&p, end, idx, 0);
             break;
         case C2_PARAM_OUT_ACTUAL_DELAY:
-            append_c2_u32(&p, end, idx, is_enc ? 4u : 12u);
+            append_c2_u32(&p, end, idx, is_enc ? 4u : 16u);
             break;
         case C2_PARAM_IN_SUGGESTED_COUNT:
             append_c2_u32(&p, end, idx, is_enc ? 8u : 16u);
             break;
         case C2_PARAM_OUT_SUGGESTED_COUNT:
-            append_c2_u32(&p, end, idx, is_enc ? 8u : 16u);
+            append_c2_u32(&p, end, idx, is_enc ? 8u : 20u);
             break;
         case C2_PARAM_IN_MAX_BUF_SIZE:
         case C2_PARAM_OUT_MAX_BUF_SIZE:
@@ -917,14 +929,14 @@ static int32_t write_done_block_elem(AParcel *p, const void *arr, size_t idx) {
         };
         write_c2_params(p, (const uint8_t *)range_meta, (int32_t)sizeof(range_meta));
     } else {
-        /* C2Hal_RectInfo (C2GlobalParam<C2Info, C2Rect, 1> = 0xE0000001u: left, top, width, height) */
+        /* C2Hal_RectInfo (C2GlobalParam<C2Info, C2Rect, 1> = 0xE0000001u: width, height, left, top) */
         uint32_t rect_meta[6] = {
             24u,
             0xE0000001u,
-            0u,
-            0u,
             ctx->c->width,
             ctx->c->height,
+            0u,
+            0u,
         };
         write_c2_params(p, (const uint8_t *)rect_meta, (int32_t)sizeof(rect_meta)); /* meta */
     }
@@ -1159,20 +1171,84 @@ static void send_enc_work_done(c2_comp_t *c, int64_t frame_index, int64_t ts_us,
 static AHardwareBuffer *igba_allocate(AIBinder *igba, uint32_t w, uint32_t h,
                                       uint32_t format, uint64_t usage);
 
-static AHardwareBuffer *alloc_dmabuf_ahb(c2_comp_t *c) {
+static void igba_deallocate_id(AIBinder *igba, uint64_t id) {
+    if (!igba || id == 0) return;
+    AParcel *in = NULL, *out = NULL;
+    if (G.prepareTransaction(igba, &in) != STATUS_OK || !in) return;
+    G.writeInt64(in, (int64_t)id);
+    if (G.transact(igba, IGBA_TX_DEALLOCATE, &in, &out, 0) == STATUS_OK && out)
+        G.AParcel_delete(out);
+}
+
+/* Return an unused IGraphicBufferAllocator buffer back to SurfaceView's pool
+ * before releasing our local AHB reference, so V4L2_EVENT_SOURCE_CHANGE never
+ * leaks BufferQueue slots across YouTube Shorts scrolls. */
+static void igba_release_unused(c2_comp_t *c, AHardwareBuffer *ahb) {
+    if (!ahb) return;
+    if (c && G.ahb_getId) {
+        uint64_t id = 0;
+        if (G.ahb_getId(ahb, &id) == 0 && id != 0) {
+            pthread_mutex_lock(&c->lock);
+            AIBinder *igba = c->igba;
+            if (igba) G.AIBinder_incStrong(igba);
+            pthread_mutex_unlock(&c->lock);
+            if (igba) {
+                igba_deallocate_id(igba, id);
+                G.AIBinder_decStrong(igba);
+            }
+        }
+    }
+    if (G.ahb_release) G.ahb_release(ahb);
+}
+
+/* Fill NV12 vertical padding rows (height .. slice_h-1) with pure black
+ * (Y=0x10, UV=0x80) once at allocation time so zero-initialized DMA-BUF pages
+ * (Y=0, U=0, V=0 = neon green) can never bleed through GL_LINEAR sampling. */
+static void clear_nv12_padding_black(c2_comp_t *c, AHardwareBuffer *ahb) {
+    if (!c || !ahb || !G.ahb_getNativeHandle) return;
+    if (c->height == 0 || c->slice_h <= c->height || c->stride == 0 || c->cap_sizeimage == 0)
+        return;
+    const native_handle_t *nh = (const native_handle_t *)G.ahb_getNativeHandle(ahb);
+    if (!nh || nh->numFds < 1 || nh->data[0] < 0) return;
+    int fd = nh->data[0];
+    size_t y_off = (size_t)c->height * c->stride;
+    size_t y_pad = (size_t)(c->slice_h - c->height) * c->stride;
+    size_t uv_base = (size_t)c->slice_h * c->stride;
+    size_t uv_off = uv_base + (size_t)(c->height / 2) * c->stride;
+    size_t uv_pad = (size_t)((c->slice_h - c->height) / 2) * c->stride;
+    if (uv_off + uv_pad > c->cap_sizeimage) return;
+
+    uint8_t *base = (uint8_t *)mmap(NULL, c->cap_sizeimage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) return;
+    struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    memset(base + y_off, 0x10, y_pad);
+    memset(base + uv_off, 0x80, uv_pad);
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(base, c->cap_sizeimage);
+}
+
+static AHardwareBuffer *alloc_dmabuf_ahb(c2_comp_t *c, int max_tries) {
     uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                      AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
     AHardwareBuffer *ahb = NULL;
+    if (max_tries < 1) max_tries = 1;
     pthread_mutex_lock(&c->lock);
     AIBinder *igba = c->igba;
     if (igba) G.AIBinder_incStrong(igba);
     pthread_mutex_unlock(&c->lock);
 
     if (igba) {
-        ahb = igba_allocate(igba, c->coded_w, c->coded_h,
-                            AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420, usage);
+        for (int tries = 0; tries < max_tries; tries++) {
+            ahb = igba_allocate(igba, c->coded_w, c->coded_h,
+                                AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420, usage);
+            if (ahb) break;
+            if (tries + 1 < max_tries) usleep(5000);
+        }
         G.AIBinder_decStrong(igba);
     }
+    if (ahb) clear_nv12_padding_black(c, ahb);
     return ahb;
 }
 
@@ -1347,11 +1423,38 @@ static void v4l2_setup_capture(c2_comp_t *c) {
         c->width = c->coded_w;
         c->height = c->coded_h;
     }
+    /* MSM8996 Venus FW (HFI v3) often reports the macroblock-aligned size (e.g. 1088) as
+     * the compose rect. Apply the H.264 SPS frame_cropping so padding rows (zero = green)
+     * are never shown at the bottom/right of the video. */
+    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_bottom > 0 &&
+        (c->height & 15u) == 0 && (uint32_t)c->sps_crop_bottom < c->height)
+        c->height -= (uint32_t)c->sps_crop_bottom;
+    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_right > 0 &&
+        (c->width & 15u) == 0 && (uint32_t)c->sps_crop_right < c->width)
+        c->width -= (uint32_t)c->sps_crop_right;
+    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_VP9 &&
+        c->vp9_w > 0 && c->vp9_h > 0 &&
+        c->vp9_w <= c->coded_w && c->vp9_h <= c->coded_h) {
+        c->width = c->vp9_w;
+        c->height = c->vp9_h;
+    }
+    c->width &= ~1u;
+    c->height &= ~1u;
+    {
+        char cmsg[180];
+        snprintf(cmsg, sizeof(cmsg),
+                 "<6>sailfish_codec2_hal: fmt coded=%ux%u stride=%u size=%u crop=%ux%u (sps r=%d b=%d vp9=%ux%u)\n",
+                 c->coded_w, c->coded_h, c->stride, c->cap_sizeimage, c->width, c->height,
+                 c->sps_crop_right, c->sps_crop_bottom, c->vp9_w, c->vp9_h);
+        klog(cmsg);
+    }
 
     struct v4l2_control ctrl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, .value = 0 };
     xioctl(c->vfd, VIDIOC_G_CTRL, &ctrl);
-    uint32_t nbuf = (ctrl.value > 0) ? (uint32_t)(ctrl.value + 2) : 8;
-    if (nbuf > 20) nbuf = 20;
+    uint32_t min_buf = (ctrl.value > 0) ? (uint32_t)ctrl.value : 6;
+    uint32_t nbuf = min_buf + 2;
+    if (nbuf > 14) nbuf = 14;
+    if (nbuf < min_buf) nbuf = min_buf;
     if (nbuf > MAX_V4L2_BUFS) nbuf = MAX_V4L2_BUFS;
 
     c->cap_dmabuf = false;
@@ -1362,46 +1465,47 @@ static void v4l2_setup_capture(c2_comp_t *c) {
     memset(c->cap_ino, 0, sizeof(c->cap_ino));
     memset(c->cap_dq_seq, 0, sizeof(c->cap_dq_seq));
 
-    /* Try zero-copy V4L2_MEMORY_DMABUF via IGraphicBufferAllocator first */
+    /* Zero-copy V4L2_MEMORY_DMABUF (with Venus v3 split-mode internal UBWC DPB so
+     * DMABUF CAPTURE buffers are write-only); allow MMAP override via no_dmabuf. */
     if (c->igba && G.ahb_getNativeHandle && G.ahb_release &&
         access("/data/local/tmp/no_dmabuf", F_OK) != 0) {
-        AHardwareBuffer *probe = alloc_dmabuf_ahb(c);
+        AHardwareBuffer *probe = alloc_dmabuf_ahb(c, 8);
         if (probe && verify_dmabuf_nv12_layout(c, probe)) {
             struct v4l2_requestbuffers req;
             memset(&req, 0, sizeof(req));
             req.count = MAX_V4L2_BUFS; /* 32 slots so every BufferQueue buffer gets a dedicated V4L2 slot */
             req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
             req.memory = V4L2_MEMORY_DMABUF;
-            if (xioctl(c->vfd, VIDIOC_REQBUFS, &req) == 0 && req.count >= nbuf) {
+            if (xioctl(c->vfd, VIDIOC_REQBUFS, &req) == 0 && req.count >= min_buf) {
                 int cnt = (int)(req.count > MAX_V4L2_BUFS ? MAX_V4L2_BUFS : req.count);
                 c->cap_cnt = cnt;
-                bool all_ok = true;
+                int queued_init = 0;
                 for (int i = 0; i < (int)nbuf; i++) {
-                    AHardwareBuffer *ahb = (i == 0) ? probe : alloc_dmabuf_ahb(c);
+                    AHardwareBuffer *ahb = (i == 0) ? probe : alloc_dmabuf_ahb(c, 8);
                     if (i == 0) probe = NULL;
                     if (!ahb || !queue_dmabuf_by_inode(c, ahb)) {
-                        if (ahb) G.ahb_release(ahb);
-                        all_ok = false;
+                        if (ahb) igba_release_unused(c, ahb);
                         break;
                     }
+                    queued_init++;
                 }
                 enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-                if (all_ok && xioctl(c->vfd, VIDIOC_STREAMON, &t) == 0) {
-                    c->cap_target = (int)nbuf;
+                if (queued_init >= (int)min_buf && xioctl(c->vfd, VIDIOC_STREAMON, &t) == 0) {
+                    c->cap_target = queued_init;
                     c->cap_dmabuf = true;
                     c->cap_started = true;
                     c->config_dirty = true;
                     char msg[160];
                     snprintf(msg, sizeof(msg),
                              "<6>sailfish_codec2_hal: capture %ux%u (coded %ux%u, dmabuf=1, slots=%d, init=%d)\n",
-                             c->width, c->height, c->coded_w, c->coded_h, cnt, (int)nbuf);
+                             c->width, c->height, c->coded_w, c->coded_h, cnt, queued_init);
                     klog(msg);
                     return;
                 }
                 /* Clean up failed DMABUF attempt and fall back to MMAP */
                 for (int i = 0; i < cnt; i++) {
                     if (c->cap_ahb[i]) {
-                        G.ahb_release(c->cap_ahb[i]);
+                        igba_release_unused(c, c->cap_ahb[i]);
                         c->cap_ahb[i] = NULL;
                     }
                     c->cap_ino[i] = 0;
@@ -1417,7 +1521,7 @@ static void v4l2_setup_capture(c2_comp_t *c) {
                 klog("<4>sailfish_codec2_hal: dmabuf QBUF/STREAMON failed, falling back to MMAP\n");
             }
         }
-        if (probe) G.ahb_release(probe);
+        if (probe) igba_release_unused(c, probe);
     }
 
     struct v4l2_requestbuffers req;
@@ -1514,8 +1618,12 @@ static AHardwareBuffer *nv12_to_ahb(c2_comp_t *c, const uint8_t *nv12, uint32_t 
     pthread_mutex_unlock(&c->lock);
 
     if (igba) {
-        ahb = igba_allocate(igba, c->width, c->height,
-                            AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420, usage);
+        for (int tries = 0; tries < 3; tries++) {
+            ahb = igba_allocate(igba, c->width, c->height,
+                                AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420, usage);
+            if (ahb) break;
+            if (tries < 2) usleep(2000);
+        }
         G.AIBinder_decStrong(igba);
     }
     if (!ahb && G.ahb_allocate) {
@@ -1535,7 +1643,7 @@ static AHardwareBuffer *nv12_to_ahb(c2_comp_t *c, const uint8_t *nv12, uint32_t 
     AHardwareBuffer_Planes planes;
     memset(&planes, 0, sizeof(planes));
     if (G.ahb_lockPlanes(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &planes) != 0) {
-        G.ahb_release(ahb);
+        igba_release_unused(c, ahb);
         return NULL;
     }
 
@@ -1596,7 +1704,7 @@ static void v4l2_teardown_capture(c2_comp_t *c) {
             munmap(c->cap_map[i], c->cap_len[i]);
         c->cap_map[i] = NULL;
         if (c->cap_ahb[i]) {
-            G.ahb_release(c->cap_ahb[i]);
+            igba_release_unused(c, c->cap_ahb[i]);
             c->cap_ahb[i] = NULL;
         }
         c->cap_ino[i] = 0;
@@ -1674,8 +1782,49 @@ static int br_read_se(bit_reader_t *br, int32_t *out) {
     return 0;
 }
 
+/* Parse exact visible width x height from a VP9 uncompressed keyframe header
+ * so we never expose Venus 32-line scanline padding (zero = green bar). */
+static bool parse_vp9_keyframe_dims(const uint8_t *buf, size_t len,
+                                    uint32_t *out_w, uint32_t *out_h) {
+    if (!buf || len < 10) return false;
+    bit_reader_t br = { buf, len, 0 };
+    uint32_t v = 0, p_lo = 0, p_hi = 0, profile = 0, cs = 0, w = 0, h = 0;
+    if (br_read_bits(&br, 2, &v) < 0 || v != 2u) return false; /* frame_marker == 2 */
+    if (br_read_bit(&br, &p_lo) < 0 || br_read_bit(&br, &p_hi) < 0) return false;
+    profile = (p_hi << 1) | p_lo;
+    if (profile == 3u) {
+        if (br_read_bit(&br, &v) < 0 || v != 0u) return false; /* reserved_zero */
+    }
+    if (br_read_bit(&br, &v) < 0 || v != 0u) return false; /* show_existing_frame == 0 */
+    if (br_read_bit(&br, &v) < 0 || v != 0u) return false; /* frame_type == KEY_FRAME (0) */
+    if (br_read_bits(&br, 2, &v) < 0) return false;        /* show_frame, error_resilient_mode */
+    /* 24-bit VP9 keyframe sync code: 0x49 0x83 0x42 */
+    if (br_read_bits(&br, 24, &v) < 0 || v != 0x498342u) return false;
+    /* color_config(profile) */
+    if (profile >= 2u && br_read_bit(&br, &v) < 0) return false; /* ten_or_twelve_bit */
+    if (br_read_bits(&br, 3, &cs) < 0) return false;             /* color_space */
+    if (cs != 7u) { /* != CS_RGB */
+        if (br_read_bit(&br, &v) < 0) return false; /* color_range */
+        if ((profile == 1u || profile == 3u) && br_read_bits(&br, 3, &v) < 0) return false;
+    } else if ((profile == 1u || profile == 3u) && br_read_bit(&br, &v) < 0) {
+        return false;
+    }
+    /* frame_size() */
+    if (br_read_bits(&br, 16, &w) < 0 || br_read_bits(&br, 16, &h) < 0) return false;
+    w += 1u;
+    h += 1u;
+    if (w < 16u || w > 4096u || h < 16u || h > 4096u) return false;
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
 /* Strip VUI parameters from any H.264 SPS NAL (type 7) in an Annex-B buffer
  * to avoid MSM8996 Venus 3xx h264VspSpsParser VUI syntax errors. */
+/* Last parsed H.264 SPS frame_cropping (luma pixels), consumed by the calling decode thread */
+static __thread int32_t g_sps_crop_right = -1;
+static __thread int32_t g_sps_crop_bottom = -1;
+
 static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
     size_t i = 0;
     bool modified = false;
@@ -1788,9 +1937,18 @@ static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
                     if (ok && (br_read_bits(&br, 1, &tmp_u) < 0 ||
                                br_read_bits(&br, 1, &cropping) < 0)) ok = 0;
                     if (ok && cropping) {
+                        uint32_t crop_v[4] = { 0, 0, 0, 0 }; /* left, right, top, bottom */
                         for (int c_idx = 0; c_idx < 4 && ok; c_idx++) {
-                            if (br_read_ue(&br, &tmp_u) < 0) ok = 0;
+                            if (br_read_ue(&br, &crop_v[c_idx]) < 0) ok = 0;
                         }
+                        if (ok) {
+                            /* 4:2:0: CropUnitX = 2, CropUnitY = 2 * (2 - frame_mbs_only) */
+                            g_sps_crop_right = (int32_t)(crop_v[1] * 2);
+                            g_sps_crop_bottom = (int32_t)(crop_v[3] * 2 * (2 - frame_mbs_only));
+                        }
+                    } else if (ok) {
+                        g_sps_crop_right = 0;
+                        g_sps_crop_bottom = 0;
                     }
                     size_t vui_bit_pos = br.bit_pos;
                     if (ok && br_read_bits(&br, 1, &vui_present) == 0 && vui_present == 1) {
@@ -1878,9 +2036,16 @@ static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
     return final_len;
 }
 
+static int v4l2_open_dec_vfd(c2_comp_t *c);
+static void v4l2_close_dec_vfd(c2_comp_t *c);
+
 static void *v4l2_worker(void *arg) {
     c2_comp_t *c = (c2_comp_t *)arg;
     int64_t out_frame_idx = 0;
+    uint32_t dbg_q_in = 0, dbg_dq_out = 0, dbg_rec = 0;
+    struct timespec last_cap_ts = { 0, 0 };
+    bool stall_logged = false;
+    clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
 
     while (true) {
         pthread_mutex_lock(&c->lock);
@@ -1895,21 +2060,38 @@ static void *v4l2_worker(void *arg) {
                 c->q_count--;
             }
             memset(c->ts_map, 0, sizeof(c->ts_map));
+            c->vp9_w = 0;
+            c->vp9_h = 0;
+            c->eos_pending = false;
             pthread_mutex_unlock(&c->lock);
 
-            /* Only STREAMOFF/ON OUTPUT_MPLANE during flush: stopping both queues
-             * triggers hfi_session_deinit() in qcom-venus (killing the session with EIO). */
-            enum v4l2_buf_type tout = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-            xioctl(c->vfd, VIDIOC_STREAMOFF, &tout);
-            for (int i = 0; i < c->out_cnt; i++) c->out_in_use[i] = false;
-            xioctl(c->vfd, VIDIOC_STREAMON, &tout);
+            /* Full V4L2 session reset on flush: cleanly returns all old SurfaceView
+             * DMABUFs via igba_release_unused(), wipes stale VP9/H.264 DPB references
+             * (preventing green macroblocks), and guarantees V4L2_EVENT_SOURCE_CHANGE
+             * even when consecutive YouTube Shorts have the exact same resolution. */
+            bool any_out = false;
+            for (int i = 0; i < c->out_cnt; i++) {
+                if (c->out_in_use[i]) { any_out = true; break; }
+            }
+            if (c->cap_started || any_out || dbg_q_in > 0) {
+                v4l2_close_dec_vfd(c);
+                if (v4l2_open_dec_vfd(c) == C2_OK) {
+                    klog("<6>sailfish_codec2_hal: reset V4L2 decoder session on flush\n");
+                } else {
+                    klog("<4>sailfish_codec2_hal: V4L2 decoder reopen failed on flush\n");
+                }
+                dbg_q_in = 0;
+                dbg_dq_out = 0;
+                dbg_rec = 0;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
+            stall_logged = false;
 
             pthread_mutex_lock(&c->lock);
             c->flush_req = false;
             if (c->csd_len > 0) c->csd_pending = true;
             pthread_cond_broadcast(&c->cond);
             pthread_mutex_unlock(&c->lock);
-            klog("<6>sailfish_codec2_hal: flushed V4L2 OUTPUT queue\n");
             continue;
         }
         /* Feed any queued input buffers into free V4L2 OUTPUT slots */
@@ -1927,6 +2109,18 @@ static void *v4l2_worker(void *arg) {
             if (qi.data && qi.len > 0 && c->out_map[slot]) {
                 size_t clean_len = (c->def->v4l2_fourcc == V4L2_PIX_FMT_H264)
                     ? sanitize_h264_sps_vui(qi.data, qi.len) : qi.len;
+                if (g_sps_crop_bottom >= 0) {
+                    c->sps_crop_right = g_sps_crop_right;
+                    c->sps_crop_bottom = g_sps_crop_bottom;
+                    g_sps_crop_right = g_sps_crop_bottom = -1;
+                }
+                if (c->def->v4l2_fourcc == V4L2_PIX_FMT_VP9) {
+                    uint32_t vw = 0, vh = 0;
+                    if (parse_vp9_keyframe_dims(qi.data, qi.len, &vw, &vh)) {
+                        c->vp9_w = vw;
+                        c->vp9_h = vh;
+                    }
+                }
 
                 /* Buffer FLAG_CODEC_CONFIG (SPS/PPS/VPS) and prepend to the next access unit
                  * so Venus 3xx frame-mode decoder always gets SPS+PPS+IDR in one QBUF. */
@@ -1974,6 +2168,7 @@ static void *v4l2_worker(void *arg) {
                     klog(msg);
                 }
                 if (qrc == 0) {
+                    dbg_q_in++;
                     c->out_in_use[slot] = true;
                     if (qi.flags & 0x80000000u) { /* C2FrameData::FLAG_CODEC_CONFIG */
                         send_work_done(c, qi.frame_index, qi.timestamp_us, qi.custom_ordinal, qi.flags, NULL);
@@ -1987,10 +2182,23 @@ static void *v4l2_worker(void *arg) {
                     }
                 }
             } else if (qi.flags & 2u) { /* empty EOS work */
-                send_work_done(c, qi.frame_index, qi.timestamp_us, qi.custom_ordinal, 2u, NULL);
+                if (!c->cap_started) {
+                    send_work_done(c, qi.frame_index, qi.timestamp_us, qi.custom_ordinal, 2u, NULL);
+                } else {
+                    c->eos_pending = true;
+                    c->eos_fidx = qi.frame_index;
+                    c->eos_ts = qi.timestamp_us;
+                    c->eos_cust = qi.custom_ordinal;
+                }
             }
             free(qi.data);
             if (qi.flags & 2u) { /* C2FrameData::FLAG_END_OF_STREAM */
+                if (qi.len > 0) {
+                    c->eos_pending = true;
+                    c->eos_fidx = qi.frame_index;
+                    c->eos_ts = qi.timestamp_us;
+                    c->eos_cust = qi.custom_ordinal;
+                }
                 struct v4l2_decoder_cmd dcmd;
                 memset(&dcmd, 0, sizeof(dcmd));
                 dcmd.cmd = V4L2_DEC_CMD_STOP;
@@ -2003,10 +2211,10 @@ static void *v4l2_worker(void *arg) {
         pthread_mutex_lock(&c->cap_lock);
         if (c->cap_started && c->cap_dmabuf) {
             while (c->cap_queued < c->cap_target) {
-                AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c);
+                AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c, 1);
                 if (!next_ahb) break;
                 if (!queue_dmabuf_by_inode(c, next_ahb)) {
-                    G.ahb_release(next_ahb);
+                    igba_release_unused(c, next_ahb);
                     break;
                 }
             }
@@ -2041,8 +2249,12 @@ static void *v4l2_worker(void *arg) {
                     if (c->cap_started)
                         v4l2_teardown_capture(c);
                     v4l2_setup_capture(c);
+                    clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
+                    stall_logged = false;
                 } else if (ev.type == V4L2_EVENT_EOS) {
-                    send_work_done(c, out_frame_idx++, 0, 0, 2u, NULL);
+                    /* Do NOT send EOS here before CAPTURE DQBUF finishes draining:
+                     * V4L2_BUF_FLAG_LAST (or the 300ms drain timeout) delivers EOS
+                     * strictly after the final decoded frame. */
                 }
             }
         }
@@ -2117,7 +2329,25 @@ static void *v4l2_worker(void *arg) {
                         c->cap_dq_seq[buf.index] = ++c->cap_seq;
                         if (c->cap_queued > 0) c->cap_queued--;
                     }
-                } else if (pl.bytesused > 0 && c->cap_map[buf.index]) {
+                }
+                /* HFI_FLUSH_ALL (on OUTPUT STREAMOFF during seek/scroll) returns all queued
+                 * CAPTURE buffers with bytesused=0 (or stale pre-flush frames not in ts_map).
+                 * Never send those to CCodec (which logs "discarded an unknown buffer" and
+                 * leaks BufferQueue slots): recycle the exact same AHB straight back to Venus. */
+                if (!(buf.flags & V4L2_BUF_FLAG_LAST) && (pl.bytesused == 0 || !matched)) {
+                    dbg_rec++;
+                    if (c->cap_dmabuf) {
+                        if (ahb && !qbuf_cap_dmabuf(c, (int)buf.index, ahb, c->cap_ino[buf.index]))
+                            igba_release_unused(c, ahb);
+                    } else {
+                        xioctl(c->vfd, VIDIOC_QBUF, &buf);
+                    }
+                    continue;
+                }
+                dbg_dq_out++;
+                clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
+                stall_logged = false;
+                if (!c->cap_dmabuf && pl.bytesused > 0 && c->cap_map[buf.index]) {
                     ahb = nv12_to_ahb(c, (const uint8_t *)c->cap_map[buf.index], pl.bytesused);
                 }
                 if (out_frame_idx == 1) {
@@ -2126,13 +2356,29 @@ static void *v4l2_worker(void *arg) {
                              ahb ? 1 : 0, c->cap_dmabuf ? 1 : 0);
                     klog(msg);
                 }
+                if (buf.flags & V4L2_BUF_FLAG_LAST) {
+                    if (pl.bytesused > 0 && matched && ahb) {
+                        send_work_done(c, fidx, ts, cust, 0u, ahb);
+                        G.ahb_release(ahb);
+                        ahb = NULL;
+                    } else if (ahb) {
+                        igba_release_unused(c, ahb);
+                        ahb = NULL;
+                    }
+                    if (c->eos_pending) {
+                        send_work_done(c, c->eos_fidx, c->eos_ts, c->eos_cust, 2u, NULL);
+                        c->eos_pending = false;
+                        klog("<6>sailfish_codec2_hal: EOS delivered (last buf)\n");
+                    }
+                    continue;
+                }
                 send_work_done(c, fidx, ts, cust, wflags, ahb);
                 if (ahb) G.ahb_release(ahb);
                 if (!(buf.flags & V4L2_BUF_FLAG_LAST)) {
                     if (c->cap_dmabuf) {
-                        AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c);
+                        AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c, 1);
                         if (next_ahb && !queue_dmabuf_by_inode(c, next_ahb))
-                            G.ahb_release(next_ahb);
+                            igba_release_unused(c, next_ahb);
                     } else {
                         xioctl(c->vfd, VIDIOC_QBUF, &buf);
                     }
@@ -2141,15 +2387,90 @@ static void *v4l2_worker(void *arg) {
             pthread_mutex_unlock(&c->cap_lock);
         }
 after_cap_dq:;
+        if (c->eos_pending && c->cap_started) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t ms = (int64_t)(now.tv_sec - last_cap_ts.tv_sec) * 1000 +
+                         (now.tv_nsec - last_cap_ts.tv_nsec) / 1000000;
+            if (ms > 300) {
+                send_work_done(c, c->eos_fidx, c->eos_ts, c->eos_cust, 2u, NULL);
+                c->eos_pending = false;
+                klog("<6>sailfish_codec2_hal: EOS delivered (drain timeout)\n");
+            }
+        }
+        if (c->cap_started && !stall_logged) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t ms = (int64_t)(now.tv_sec - last_cap_ts.tv_sec) * 1000 +
+                         (now.tv_nsec - last_cap_ts.tv_nsec) / 1000000;
+            if (ms > 1500) {
+                int out_used = 0, ts_valid = 0;
+                pthread_mutex_lock(&c->lock);
+                for (int i = 0; i < c->out_cnt; i++) if (c->out_in_use[i]) out_used++;
+                for (int i = 0; i < 32; i++) if (c->ts_map[i].valid) ts_valid++;
+                int q_cnt = c->q_count;
+                pthread_mutex_unlock(&c->lock);
+                if (q_cnt > 0 || out_used > 0 || ts_valid > 0) {
+                    char smsg[192];
+                    snprintf(smsg, sizeof(smsg),
+                             "<4>sailfish_codec2_hal: STALL >1.5s q=%d out_used=%d cap_q=%d/%d dmabuf=%d ts_valid=%d in=%u out=%u rec=%u\n",
+                             q_cnt, out_used, c->cap_queued, c->cap_target, c->cap_dmabuf ? 1 : 0,
+                             ts_valid, dbg_q_in, dbg_dq_out, dbg_rec);
+                    klog(smsg);
+                    stall_logged = true;
+                }
+            }
+        }
     }
     return NULL;
 }
 
-static int v4l2_start_dec(c2_comp_t *c) {
-    if (c->started) return C2_OK;
-    c->vfd = open("/dev/video0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+static int open_v4l2_by_name(const char *target) {
+    char spath[64], dpath[32], name[128];
+    for (int i = 0; i < 32; i++) {
+        snprintf(spath, sizeof(spath), "/sys/class/video4linux/video%d/name", i);
+        FILE *f = fopen(spath, "r");
+        if (!f) continue;
+        bool match = false;
+        if (fgets(name, sizeof(name), f)) {
+            name[strcspn(name, "\r\n")] = 0;
+            if (strcmp(name, target) == 0) match = true;
+        }
+        fclose(f);
+        if (match) {
+            snprintf(dpath, sizeof(dpath), "/dev/video%d", i);
+            return open(dpath, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        }
+    }
+    return -1;
+}
+
+static void v4l2_close_dec_vfd(c2_comp_t *c) {
+    if (c->vfd < 0) return;
+    if (c->cap_started)
+        v4l2_teardown_capture(c);
+    enum v4l2_buf_type t1 = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    xioctl(c->vfd, VIDIOC_STREAMOFF, &t1);
+    for (int i = 0; i < c->out_cnt; i++) {
+        if (c->out_map[i] && c->out_map[i] != MAP_FAILED)
+            munmap(c->out_map[i], c->out_len[i]);
+        c->out_map[i] = NULL;
+        c->out_len[i] = 0;
+        c->out_in_use[i] = false;
+    }
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    xioctl(c->vfd, VIDIOC_REQBUFS, &req);
+    c->out_cnt = 0;
+    close(c->vfd);
+    c->vfd = -1;
+}
+
+static int v4l2_open_dec_vfd(c2_comp_t *c) {
+    c->vfd = open_v4l2_by_name("qcom-venus-decoder");
     if (c->vfd < 0) return C2_BAD_STATE;
-    pthread_mutex_init(&c->cap_lock, NULL);
 
     struct v4l2_event_subscription sub;
     memset(&sub, 0, sizeof(sub));
@@ -2170,6 +2491,15 @@ static int v4l2_start_dec(c2_comp_t *c) {
         close(c->vfd); c->vfd = -1;
         return C2_BAD_VALUE;
     }
+
+    /* Inform Venus of 60fps target so load_scale_v3 clocks video_core_clk to 346.6 MHz
+     * instead of staying stuck at the 150 MHz 1080p30 idle OPP. */
+    struct v4l2_streamparm sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    sp.parm.capture.timeperframe.numerator = 1;
+    sp.parm.capture.timeperframe.denominator = 60;
+    xioctl(c->vfd, VIDIOC_S_PARM, &sp);
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -2202,14 +2532,22 @@ static int v4l2_start_dec(c2_comp_t *c) {
 
     enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     if (xioctl(c->vfd, VIDIOC_STREAMON, &t) < 0) {
-        close(c->vfd); c->vfd = -1;
+        v4l2_close_dec_vfd(c);
         return C2_BAD_STATE;
     }
+    c->cap_started = false;
+    c->config_dirty = false;
+    return C2_OK;
+}
+
+static int v4l2_start_dec(c2_comp_t *c) {
+    if (c->started) return C2_OK;
+    pthread_mutex_init(&c->cap_lock, NULL);
+    int rc = v4l2_open_dec_vfd(c);
+    if (rc != C2_OK) return rc;
 
     c->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     c->stop_req = false;
-    c->cap_started = false;
-    c->config_dirty = false;
     c->started = true;
     c->thread_running = (pthread_create(&c->thread, NULL, v4l2_worker, c) == 0);
     return C2_OK;
@@ -2248,7 +2586,7 @@ static void v4l2_stop_dec(c2_comp_t *c) {
                 munmap(c->cap_map[i], c->cap_len[i]);
             c->cap_map[i] = NULL;
             if (c->cap_ahb[i]) {
-                if (G.ahb_release) G.ahb_release(c->cap_ahb[i]);
+                igba_release_unused(c, c->cap_ahb[i]);
                 c->cap_ahb[i] = NULL;
             }
             c->cap_ino[i] = 0;
@@ -2640,10 +2978,10 @@ static void *v4l2_enc_worker(void *arg) {
 
 static int32_t v4l2_start_enc(c2_comp_t *c) {
     if (c->started) return C2_OK;
-    c->vfd = open("/dev/video1", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    c->vfd = open_v4l2_by_name("qcom-venus-encoder");
     if (c->vfd < 0) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: open(/dev/video1) failed errno=%d\n", errno);
+        snprintf(msg, sizeof(msg), "<3>sailfish_codec2_hal: open(qcom-venus-encoder) failed errno=%d\n", errno);
         klog(msg);
         return C2_BAD_STATE;
     }
@@ -3565,6 +3903,8 @@ static c2_comp_t *alloc_comp(const codec_def_t *def, AIBinder *listener) {
     c->next_pool_id = 16;
     c->width = 1280;
     c->height = 720;
+    c->sps_crop_right = -1;
+    c->sps_crop_bottom = -1;
     c->max_in_size = 2 * 1024 * 1024;
     c->bitrate = 8000000;
     c->fps = 30.0f;
@@ -3838,6 +4178,7 @@ int main(void) {
         *(void **)(&G.ahb_unlock) = dlsym(hnw, "AHardwareBuffer_unlock");
         *(void **)(&G.ahb_writeToParcel) = dlsym(hnw, "AHardwareBuffer_writeToParcel");
         *(void **)(&G.ahb_readFromParcel) = dlsym(hnw, "AHardwareBuffer_readFromParcel");
+        *(void **)(&G.ahb_getId) = dlsym(hnw, "AHardwareBuffer_getId");
     }
 
     void *hbp2 = dlopen("libstagefright_aidl_bufferpool2.so", RTLD_NOW);

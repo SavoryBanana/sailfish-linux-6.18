@@ -159,11 +159,22 @@ static void venus_sys_error_handler(struct work_struct *work)
 	pm_runtime_put_sync(core->dev);
 
 	if (failed) {
+		static int retry_cnt;
+
 		disable_irq_nosync(core->irq);
 		dev_warn_ratelimited(core->dev,
-				     "System error has occurred, recovery failed to %s\n",
-				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+				     "System error has occurred, recovery failed to %s (attempt %d)\n",
+				     err_msg, retry_cnt + 1);
+		if (++retry_cnt < 3) {
+			schedule_delayed_work(&core->work, msecs_to_jiffies(200));
+		} else {
+			dev_err(core->dev, "Venus recovery aborted after 3 attempts to protect MMSS/display\n");
+			retry_cnt = 0;
+			mutex_lock(&core->lock);
+			venus_shutdown(core);
+			wake_up_all(&core->sys_err_done);
+			mutex_unlock(&core->lock);
+		}
 		return;
 	}
 

@@ -774,8 +774,9 @@ static int vdec_output_conf(struct venus_inst *inst)
 	if (width > 1920 && height > ALIGN(1080, 32))
 		ubwc = true;
 
-	/* For Venus v4/v6 UBWC format is mandatory */
-	if (IS_V4(core) || IS_V6(core))
+	/* For Venus v3/v4/v6, use split-mode internal UBWC DPB + linear NV12 OPB
+	 * so userspace DMABUF CAPTURE buffers are write-only and never corrupt DPB. */
+	if (IS_V3(core) || IS_V4(core) || IS_V6(core))
 		ubwc = true;
 
 	ret = venus_helper_get_out_fmts(inst, inst->fmt_cap->pixfmt, &out_fmt,
@@ -1290,25 +1291,32 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		struct venus_buffer *buf, *n;
+
 		ret = vdec_stop_capture(inst);
-	else
+		inst->streamon_cap = 0;
+		/* Unlink any reference-held buffers from delayed_process before
+		 * REQBUFS(0) frees them, preventing UAF in delayed_process_buf_func. */
+		list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
+			list_del_init(&buf->ref_list);
+			buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+			if (buf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
+				v4l2_m2m_buf_done(&buf->vb, VB2_BUF_STATE_ERROR);
+		}
+	} else {
 		ret = vdec_stop_output(inst);
+		inst->streamon_out = 0;
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
 	inst->session_error = 0;
 
-	if (ret)
-		goto unlock;
-
-	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-		inst->streamon_out = 0;
-	else
-		inst->streamon_cap = 0;
-
-unlock:
 	mutex_unlock(&inst->lock);
+
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		cancel_work_sync(&inst->delayed_process_work);
 }
 
 static void vdec_session_release(struct venus_inst *inst)
