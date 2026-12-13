@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 MESA_BUILD="${MESA_BUILD:-$REPO_DIR/mesa/build-fd}"
 NDK_BIN="${NDK_BIN:-$REPO_DIR/mesa/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin}"
-OUT="$SCRIPT_DIR/lib64"
+OUT="${OUT:-$SCRIPT_DIR/lib64}"
 
 mkdir -p "$OUT"
 cp "$MESA_BUILD/src/egl/libEGL_mesa.so"                     "$OUT/libEGL_adreno.so"
