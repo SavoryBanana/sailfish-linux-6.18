@@ -642,9 +642,16 @@
 };
 
 &cci_i2c0 {
+	rear_vcm: lens@72 {
+		compatible = "onnn,lc898212xd";
+		reg = <0x72>;
+		vdd-supply = <&vreg_l23a_2p8>;
+	};
+
 	camera@1a {
 		compatible = "sony,imx378";
 		reg = <0x1a>;
+		lens-focus = <&rear_vcm>;
 
 		clocks = <&mmcc CAMSS_MCLK0_CLK>;
 		clock-names = "xclk";
