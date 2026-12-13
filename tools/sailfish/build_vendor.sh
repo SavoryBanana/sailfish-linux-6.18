@@ -315,7 +315,7 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="2" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qcom.hevc.decoder" type="video/hevc" rank="16">
@@ -325,7 +325,7 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="2" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qcom.vp9.decoder" type="video/x-vnd.on2.vp9" rank="16">
@@ -335,7 +335,7 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
             <Limit name="bitrate" range="1-60000000" />
-            <Limit name="concurrent-instances" max="2" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qcom.vp8.decoder" type="video/x-vnd.on2.vp8" rank="16">
@@ -345,7 +345,7 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
             <Limit name="bitrate" range="1-40000000" />
-            <Limit name="concurrent-instances" max="2" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
     </Decoders>
