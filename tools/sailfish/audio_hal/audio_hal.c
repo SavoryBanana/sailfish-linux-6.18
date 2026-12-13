@@ -972,7 +972,7 @@ static void write_audio_port(AParcel *p, int32_t port_id) {
     /* AudioIoFlags: input (tag=0) or output (tag=1) */
     g_bn.writeInt32(p, 1); /* non-null */
     g_bn.writeInt32(p, is_in ? 0 : 1);
-    g_bn.writeInt32(p, port_id == 2 ? (1 << 1) : 0); /* PRIMARY = bit 1 for primary output */
+    g_bn.writeInt32(p, port_id == 2 ? ((1 << 1) | (1 << 3)) : 0); /* PRIMARY | DEEP_BUFFER for primary output */
     g_bn.writeParcelableArray(p, NULL, 0, write_empty_elem); /* extraAudioDescriptors */
     g_bn.writeParcelableArray(p, NULL, 0, write_empty_elem); /* gains */
     /* AudioPortExt */
