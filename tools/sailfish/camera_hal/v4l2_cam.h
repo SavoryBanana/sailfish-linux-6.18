@@ -25,5 +25,14 @@ bool v4l2_cam_get_frame_next(v4l2_cam_t *cam, uint8_t *dst, uint64_t *io_seq,
 void v4l2_cam_update_ae(v4l2_cam_t *cam, float avg_luma);
 float v4l2_cam_get_dig_gain(const v4l2_cam_t *cam);
 void v4l2_cam_get_ae_info(const v4l2_cam_t *cam, int64_t *exp_ns, int32_t *iso);
+void v4l2_cam_get_ae_state(const v4l2_cam_t *cam, float *exp_frac, float *gain_x, float *dig_gain);
+void v4l2_cam_set_ae_state(v4l2_cam_t *cam, float exp_frac, float gain_x, float dig_gain);
+
+/* Rear VCM autofocus (LC898212XD) */
+void v4l2_cam_update_af(v4l2_cam_t *cam, float focus_score);
+void v4l2_cam_trigger_af(v4l2_cam_t *cam);
+int32_t v4l2_cam_get_focus_pos(const v4l2_cam_t *cam);
+void v4l2_cam_set_focus_pos(v4l2_cam_t *cam, int32_t pos);
+uint8_t v4l2_cam_get_af_state(const v4l2_cam_t *cam);
 
 #endif /* SAILFISH_V4L2_CAM_H */

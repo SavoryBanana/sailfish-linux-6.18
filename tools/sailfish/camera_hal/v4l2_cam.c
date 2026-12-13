@@ -50,6 +50,27 @@ static int find_subdev_fd(const char *target_name) {
     return -1;
 }
 
+static int find_subdev_fd_prefix(const char *prefix) {
+    char path[64], name[128];
+    size_t plen = strlen(prefix);
+    for (int i = 0; i < 32; i++) {
+        snprintf(path, sizeof(path), "/sys/class/video4linux/v4l-subdev%d/name", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        bool match = false;
+        if (fgets(name, sizeof(name), f)) {
+            name[strcspn(name, "\r\n")] = 0;
+            if (strncmp(name, prefix, plen) == 0) match = true;
+        }
+        fclose(f);
+        if (match) {
+            snprintf(path, sizeof(path), "/dev/v4l-subdev%d", i);
+            return open(path, O_RDWR | O_CLOEXEC);
+        }
+    }
+    return -1;
+}
+
 static int find_video_fd(const char *target_name) {
     char path[64], name[128];
     for (int i = 0; i < 32; i++) {
@@ -137,6 +158,7 @@ struct v4l2_cam {
 
     int mfd;
     int sfd;
+    int lfd;
     int vfd;
     uint32_t width;
     uint32_t height;
@@ -165,6 +187,20 @@ struct v4l2_cam {
     float gain_x_max;
     float dig_gain;
     int ae_skip;
+
+    /* Contrast-detection AF state (rear LC898212XD VCM) */
+    int32_t focus_pos;
+    int af_phase;         /* 0=idle, 1=coarse, 2=fine, 3=focused */
+    uint64_t af_target_seq;
+    int af_step_idx;
+    int32_t af_best_pos;
+    int32_t af_fine_center;
+    float af_best_score;
+    float af_locked_score;
+    int af_drift_cnt;
+    int af_cooldown;
+    int af_drop_cnt;
+    bool af_active_trigger;
 };
 
 static int32_t gain_x_to_reg(int cam_id, float gx) {
@@ -227,7 +263,8 @@ v4l2_cam_t *v4l2_cam_open(int cam_id, uint32_t req_w, uint32_t req_h) {
     if (!c) return NULL;
 
     c->cam_id = cam_id;
-    c->mfd = c->sfd = c->vfd = -1;
+    c->mfd = c->sfd = c->lfd = c->vfd = -1;
+    c->focus_pos = 512;
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->cond, NULL);
 
@@ -336,6 +373,25 @@ v4l2_cam_t *v4l2_cam_open(int cam_id, uint32_t req_w, uint32_t req_h) {
     enum v4l2_buf_type bt = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     if (ioctl(c->vfd, VIDIOC_STREAMON, &bt) < 0) goto err;
 
+    /* Open VCM subdev AFTER sensor STREAMON so cam1_vana_2p8 (GPIO 49) & CCI clocks are active */
+    if (cam_id == 0) {
+        usleep(5000);
+        c->lfd = find_subdev_fd_prefix("lc898212xd");
+        if (c->lfd >= 0) {
+            c->focus_pos = 500;
+            set_subdev_ctrl(c->lfd, V4L2_CID_FOCUS_ABSOLUTE, c->focus_pos);
+            if (c->height == 1138) {
+                c->af_phase = 1;
+                c->af_step_idx = 0;
+                c->af_target_seq = 4;
+                c->af_best_pos = 500;
+                c->af_best_score = -1.0f;
+                c->af_drop_cnt = 0;
+                v4l2_cam_set_focus_pos(c, 460);
+            }
+        }
+    }
+
     c->running = true;
     if (pthread_create(&c->thread, NULL, capture_thread, c) != 0) {
         c->running = false;
@@ -345,8 +401,8 @@ v4l2_cam_t *v4l2_cam_open(int cam_id, uint32_t req_w, uint32_t req_h) {
 
     char msg[160];
     snprintf(msg, sizeof(msg),
-             "<6>sailfish_camera_hal: started V4L2 cam%d (%s %ux%u bpl=%u)\n",
-             cam_id, c->sensor, c->width, c->height, c->bpl);
+             "<6>sailfish_camera_hal: started V4L2 cam%d (%s %ux%u bpl=%u vcm=%d)\n",
+             cam_id, c->sensor, c->width, c->height, c->bpl, c->lfd >= 0 ? 1 : 0);
     klog_cam(msg);
     return c;
 
@@ -370,6 +426,7 @@ void v4l2_cam_close(v4l2_cam_t *c) {
         }
         close(c->vfd);
     }
+    if (c->lfd >= 0) close(c->lfd);
     if (c->sfd >= 0) close(c->sfd);
     if (c->mfd >= 0) {
         setup_link(c->mfd, c->ispif, 1, c->vfe, 0, 0);
@@ -472,6 +529,35 @@ void v4l2_cam_get_ae_info(const v4l2_cam_t *c, int64_t *exp_ns, int32_t *iso) {
     }
 }
 
+void v4l2_cam_get_ae_state(const v4l2_cam_t *c, float *exp_frac, float *gain_x, float *dig_gain) {
+    if (!c) return;
+    if (exp_frac) *exp_frac = (c->exp_max > 0) ? ((float)c->exp_val / (float)c->exp_max) : 0.75f;
+    if (gain_x) *gain_x = c->gain_x;
+    if (dig_gain) *dig_gain = c->dig_gain;
+}
+
+void v4l2_cam_set_ae_state(v4l2_cam_t *c, float exp_frac, float gain_x, float dig_gain) {
+    if (!c || c->sfd < 0) return;
+    if (exp_frac < 0.01f) exp_frac = 0.01f;
+    if (exp_frac > 1.0f) exp_frac = 1.0f;
+    int32_t ev = (int32_t)(exp_frac * (float)c->exp_max + 0.5f);
+    if (ev < c->exp_min) ev = c->exp_min;
+    if (ev > c->exp_max) ev = c->exp_max;
+    c->exp_val = ev;
+    if (gain_x < 1.0f) gain_x = 1.0f;
+    if (gain_x > c->gain_x_max) gain_x = c->gain_x_max;
+    c->gain_x = gain_x;
+    c->dig_gain = (dig_gain >= 1.0f && dig_gain <= 4.0f) ? dig_gain : 1.0f;
+
+    struct v4l2_control ctrl;
+    ctrl.id = V4L2_CID_EXPOSURE;
+    ctrl.value = c->exp_val;
+    (void)ioctl(c->sfd, VIDIOC_S_CTRL, &ctrl);
+    ctrl.id = V4L2_CID_ANALOGUE_GAIN;
+    ctrl.value = gain_x_to_reg(c->cam_id, c->gain_x);
+    (void)ioctl(c->sfd, VIDIOC_S_CTRL, &ctrl);
+}
+
 void v4l2_cam_update_ae(v4l2_cam_t *c, float avg_luma) {
     if (!c || c->sfd < 0) return;
     /* Update every 2 frames so AE converges in <0.5s */
@@ -517,6 +603,127 @@ void v4l2_cam_update_ae(v4l2_cam_t *c, float avg_luma) {
             if (ne < c->exp_min) ne = c->exp_min;
             c->exp_val = ne;
             set_subdev_ctrl(c->sfd, V4L2_CID_EXPOSURE, c->exp_val);
+        }
+    }
+}
+
+void v4l2_cam_set_focus_pos(v4l2_cam_t *c, int32_t pos) {
+    if (!c || c->lfd < 0) return;
+    if (pos < 0) pos = 0;
+    if (pos > 1023) pos = 1023;
+    /* Glide smoothly in <=140-unit steps so large moves don't thump */
+    int32_t cur = c->focus_pos;
+    while (abs(pos - cur) > 140) {
+        cur += (pos > cur) ? 140 : -140;
+        set_subdev_ctrl(c->lfd, V4L2_CID_FOCUS_ABSOLUTE, cur);
+        usleep(4000);
+    }
+    c->focus_pos = pos;
+    set_subdev_ctrl(c->lfd, V4L2_CID_FOCUS_ABSOLUTE, pos);
+}
+
+int32_t v4l2_cam_get_focus_pos(const v4l2_cam_t *c) {
+    return c ? c->focus_pos : 512;
+}
+
+void v4l2_cam_trigger_af(v4l2_cam_t *c) {
+    if (!c || c->lfd < 0) return;
+    c->af_phase = 1;
+    c->af_step_idx = 0;
+    c->af_best_pos = 500;
+    c->af_best_score = -1.0f;
+    c->af_drift_cnt = 0;
+    c->af_drop_cnt = 0;
+    c->af_cooldown = 0;
+    c->af_active_trigger = true;
+    v4l2_cam_set_focus_pos(c, 460);
+    c->af_target_seq = c->frame_seq + 3;
+}
+
+uint8_t v4l2_cam_get_af_state(const v4l2_cam_t *c) {
+    if (!c || c->lfd < 0) return 0; /* INACTIVE */
+    if (c->af_phase == 1 || c->af_phase == 2)
+        return c->af_active_trigger ? 3 : 1; /* ACTIVE_SCAN=3, PASSIVE_SCAN=1 */
+    if (c->af_phase == 3)
+        return c->af_active_trigger ? 4 : 2; /* FOCUSED_LOCKED=4, PASSIVE_FOCUSED=2 */
+    return 0;
+}
+
+void v4l2_cam_update_af(v4l2_cam_t *c, float focus_score) {
+    if (!c || c->lfd < 0) return;
+
+    /* Pixel 1 LC898212XD optical stroke: 460..520 = infinity/far, 580..640 = mid, 700..800 = macro */
+    static const int32_t coarse_pts[7] = { 460, 520, 580, 640, 700, 760, 800 };
+    static const int32_t fine_offs[5]  = { -30, -15, 0, 15, 30 };
+
+    if (c->af_phase == 1) {
+        if (c->frame_seq < c->af_target_seq) return;
+        if (focus_score > c->af_best_score) {
+            c->af_best_score = focus_score;
+            c->af_best_pos = coarse_pts[c->af_step_idx];
+        }
+        c->af_step_idx++;
+        if (c->af_step_idx < 7) {
+            v4l2_cam_set_focus_pos(c, coarse_pts[c->af_step_idx]);
+            c->af_target_seq = c->frame_seq + 3;
+        } else {
+            c->af_phase = 2;
+            c->af_step_idx = 0;
+            c->af_fine_center = c->af_best_pos;
+            int32_t p = c->af_fine_center + fine_offs[0];
+            if (p < 430) p = 430;
+            if (p > 820) p = 820;
+            v4l2_cam_set_focus_pos(c, p);
+            c->af_target_seq = c->frame_seq + 3;
+        }
+    } else if (c->af_phase == 2) {
+        if (c->frame_seq < c->af_target_seq) return;
+        int32_t cur_p = c->focus_pos;
+        if (focus_score > c->af_best_score) {
+            c->af_best_score = focus_score;
+            c->af_best_pos = cur_p;
+        }
+        c->af_step_idx++;
+        if (c->af_step_idx < 5) {
+            int32_t p = c->af_fine_center + fine_offs[c->af_step_idx];
+            if (p < 430) p = 430;
+            if (p > 820) p = 820;
+            v4l2_cam_set_focus_pos(c, p);
+            c->af_target_seq = c->frame_seq + 3;
+        } else {
+            /* If peak contrast is weak/flat (low-texture scene), park at infinity (500) */
+            int32_t lock_pos = (c->af_best_score < 100.0f) ? 500 : c->af_best_pos;
+            v4l2_cam_set_focus_pos(c, lock_pos);
+            c->af_locked_score = c->af_best_score;
+            c->af_phase = 3;
+            c->af_drift_cnt = 0;
+            c->af_cooldown = 45;
+            char m[96];
+            snprintf(m, sizeof(m), "<6>sailfish_camera_hal: AF locked pos=%d score=%.1f\n",
+                     lock_pos, c->af_best_score);
+            klog_cam(m);
+        }
+    } else if (c->af_phase == 3) {
+        if (c->af_cooldown > 0) {
+            c->af_cooldown--;
+            return;
+        }
+        if (c->af_locked_score > 10.0f &&
+            (focus_score < c->af_locked_score * 0.55f ||
+             focus_score > c->af_locked_score * 1.80f)) {
+            if (++c->af_drift_cnt >= 12) {
+                c->af_phase = 1;
+                c->af_step_idx = 0;
+                c->af_best_pos = 500;
+                c->af_best_score = -1.0f;
+                c->af_drift_cnt = 0;
+                c->af_drop_cnt = 0;
+                c->af_active_trigger = false;
+                v4l2_cam_set_focus_pos(c, coarse_pts[0]);
+                c->af_target_seq = c->frame_seq + 3;
+            }
+        } else {
+            c->af_drift_cnt = 0;
         }
     }
 }

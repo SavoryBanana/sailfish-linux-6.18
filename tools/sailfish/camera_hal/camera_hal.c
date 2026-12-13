@@ -205,6 +205,9 @@ static struct {
     void (*free_meta)(camera_metadata_t *metadata);
     int (*find_ro_entry)(const camera_metadata_t *src, uint32_t tag,
                          camera_metadata_ro_entry_t *entry);
+    size_t (*get_entry_count)(const camera_metadata_t *metadata);
+    int (*get_ro_entry)(const camera_metadata_t *src, size_t index,
+                        camera_metadata_ro_entry_t *entry);
 } g_meta;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -401,8 +404,13 @@ static void build_characteristics_blob(int cam_id) {
     float zoom_ratio_range[2] = { 1.0f, 4.0f };
     int32_t fps_ranges[4] = { 15, 30, 30, 30 };
     uint8_t ae_modes[1] = { ACAMERA_CONTROL_AE_MODE_ON };
-    uint8_t af_modes[2] = { ACAMERA_CONTROL_AF_MODE_OFF,
-                            ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE };
+    uint8_t af_modes_rear[4] = {
+        ACAMERA_CONTROL_AF_MODE_OFF,
+        ACAMERA_CONTROL_AF_MODE_AUTO,
+        ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+        ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+    };
+    uint8_t af_modes_front[1] = { ACAMERA_CONTROL_AF_MODE_OFF };
     uint8_t awb_modes[1] = { ACAMERA_CONTROL_AWB_MODE_AUTO };
     uint8_t ab_modes[1] = { ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO };
     uint8_t ctrl_modes[1] = { ACAMERA_CONTROL_MODE_AUTO };
@@ -413,14 +421,14 @@ static void build_characteristics_blob(int cam_id) {
     uint8_t awb_lock_avail = ACAMERA_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
     int32_t ae_comp_range[2] = { 0, 0 };
     int32_t ae_comp_step[2] = { 0, 1 };
-    int32_t max_regions[3] = { 0, 0, 0 };
+    int32_t max_regions[3] = { 0, 0, is_rear ? 1 : 0 };
     int32_t max_streams[3] = { 1, 2, 1 }; /* raw, proc, procStall */
     int32_t partial_cnt = 1;
     uint8_t pipeline_depth = 4;
     uint8_t ts_source = ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
     uint8_t crop_type = ACAMERA_SCALER_CROPPING_TYPE_CENTER_ONLY;
     uint8_t focus_cal = ACAMERA_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
-    float min_focus_dist = 0.0f;
+    float min_focus_dist = is_rear ? 10.0f : 0.0f;
     int32_t max_latency = ACAMERA_SYNC_MAX_LATENCY_PER_FRAME_CONTROL;
     int32_t jpeg_thumb_sizes[4] = { 0, 0, 320, 240 };
     int32_t jpeg_max_size = 16 * 1024 * 1024;
@@ -566,10 +574,13 @@ static void build_characteristics_blob(int cam_id) {
     g_meta.add_entry(m, ACAMERA_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focus_cal, 1);
     g_meta.add_entry(m, ACAMERA_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &max_digital_zoom, 1);
     g_meta.add_entry(m, ACAMERA_SCALER_CROPPING_TYPE, &crop_type, 1);
-    g_meta.add_entry(m, ACAMERA_CONTROL_ZOOM_RATIO_RANGE, zoom_ratio_range, 2);
+    (void)zoom_ratio_range;
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_ranges, 4);
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_AVAILABLE_MODES, ae_modes, 1);
-    g_meta.add_entry(m, ACAMERA_CONTROL_AF_AVAILABLE_MODES, af_modes, 2);
+    if (is_rear)
+        g_meta.add_entry(m, ACAMERA_CONTROL_AF_AVAILABLE_MODES, af_modes_rear, 4);
+    else
+        g_meta.add_entry(m, ACAMERA_CONTROL_AF_AVAILABLE_MODES, af_modes_front, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_AWB_AVAILABLE_MODES, awb_modes, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, ab_modes, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_AVAILABLE_MODES, ctrl_modes, 1);
@@ -578,6 +589,23 @@ static void build_characteristics_blob(int cam_id) {
     g_meta.add_entry(m, ACAMERA_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, stab_modes, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_LOCK_AVAILABLE, &ae_lock_avail, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_AWB_LOCK_AVAILABLE, &awb_lock_avail, 1);
+    int32_t req_keys[] = {
+        ACAMERA_CONTROL_MODE,
+        ACAMERA_CONTROL_CAPTURE_INTENT,
+        ACAMERA_CONTROL_AE_MODE,
+        ACAMERA_CONTROL_AE_TARGET_FPS_RANGE,
+        ACAMERA_CONTROL_AE_ANTIBANDING_MODE,
+        ACAMERA_CONTROL_AF_MODE,
+        ACAMERA_CONTROL_AF_TRIGGER,
+        ACAMERA_CONTROL_AWB_MODE,
+        ACAMERA_SCALER_CROP_REGION,
+        ACAMERA_FLASH_MODE,
+        ACAMERA_JPEG_QUALITY,
+        ACAMERA_JPEG_ORIENTATION,
+        ACAMERA_JPEG_THUMBNAIL_SIZE,
+    };
+    g_meta.add_entry(m, ACAMERA_REQUEST_AVAILABLE_REQUEST_KEYS, req_keys,
+                     (size_t)(sizeof(req_keys) / sizeof(req_keys[0])));
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_COMPENSATION_RANGE, ae_comp_range, 2);
     g_meta.add_entry(m, ACAMERA_CONTROL_AE_COMPENSATION_STEP, ae_comp_step, 1);
     g_meta.add_entry(m, ACAMERA_CONTROL_MAX_REGIONS, max_regions, 3);
@@ -712,6 +740,7 @@ typedef struct {
     int32_t num_bufs;
     int32_t jpeg_orientation;
     uint8_t jpeg_quality;
+    uint8_t af_trigger;
     float zoom_ratio;
     int32_t crop[4];
     req_buf_t bufs[MAX_STREAMS];
@@ -721,6 +750,8 @@ typedef struct {
     int cam_id;
     int32_t last_jpeg_orient;
     uint8_t last_jpeg_quality;
+    uint8_t last_af_mode;
+    uint8_t pending_af_trigger;
     float last_zoom_ratio;
     int32_t last_crop[4];
     AIBinder *cb;
@@ -728,6 +759,13 @@ typedef struct {
     isp_state_t isp;
     uint8_t *raw_scratch;
     uint32_t raw_scratch_sz;
+    uint8_t *nv12_buf;
+    size_t nv12_cap;
+    uint32_t nv12_w;
+    uint32_t nv12_h;
+    uint32_t nv12_stride;
+    float nv12_luma;
+    bool nv12_valid;
 
     cam_stream_t streams[MAX_STREAMS];
     int32_t num_streams;
@@ -844,11 +882,13 @@ static void send_capture_result(cam_session_t *s, const cap_req_t *req,
     if (!m) return;
     uint8_t ae_state = ACAMERA_CONTROL_AE_STATE_CONVERGED;
     uint8_t awb_state = ACAMERA_CONTROL_AWB_STATE_CONVERGED;
-    uint8_t af_state = ACAMERA_CONTROL_AF_STATE_INACTIVE;
+    uint8_t af_state = v4l2_cam_get_af_state(s->vcam);
     uint8_t flash_state = ACAMERA_FLASH_STATE_READY;
     uint8_t ae_mode = ACAMERA_CONTROL_AE_MODE_ON;
     uint8_t awb_mode = ACAMERA_CONTROL_AWB_MODE_AUTO;
-    uint8_t af_mode = ACAMERA_CONTROL_AF_MODE_OFF;
+    uint8_t af_mode = (s->cam_id == 0)
+        ? (s->last_af_mode ? s->last_af_mode : ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        : ACAMERA_CONTROL_AF_MODE_OFF;
     uint8_t jpeg_q = req->jpeg_quality ? req->jpeg_quality : 90;
     int32_t jpeg_orient = req->jpeg_orientation;
     int32_t thumb_sz[2] = { 0, 0 };
@@ -1023,10 +1063,55 @@ static bool fill_output_buffer(cam_session_t *s, const cam_stream_t *st,
         for (int f = 0; f < 3; f++) free(extra[f]);
     } else if (gi->format == HAL_FMT_YCBCR_420_888 || gi->format == HAL_FMT_YCRCB_420_SP) {
         uint32_t h_aligned = (gi->height + 1U) & ~1U;
+        size_t y_plane_sz = (size_t)gi->stride_bytes * h_aligned;
+        size_t uv_plane_sz = (size_t)gi->stride_bytes * (h_aligned >> 1);
+        size_t nv12_sz = y_plane_sz + uv_plane_sz;
         uint8_t *dst_y = (uint8_t *)map;
-        uint8_t *dst_uv = dst_y + (size_t)gi->stride_bytes * h_aligned;
-        luma = isp_raw10_to_nv12(&s->isp, s->raw_scratch, raw_w, raw_h, raw_bpl,
-                                 dst_y, dst_uv, gi->width, gi->height, gi->stride_bytes);
+        uint8_t *dst_uv = dst_y + y_plane_sz;
+
+        if (s->nv12_valid && s->nv12_buf &&
+            s->nv12_w == gi->width && s->nv12_h == gi->height &&
+            nv12_sz <= total_size) {
+            if (s->nv12_stride == gi->stride_bytes) {
+                memcpy(dst_y, s->nv12_buf, nv12_sz);
+            } else {
+                const uint8_t *sy = s->nv12_buf;
+                const uint8_t *suv = sy + (size_t)s->nv12_stride * h_aligned;
+                for (uint32_t row = 0; row < gi->height; row++)
+                    memcpy(dst_y + (size_t)row * gi->stride_bytes,
+                           sy + (size_t)row * s->nv12_stride, gi->width);
+                for (uint32_t row = 0; row < (h_aligned >> 1); row++)
+                    memcpy(dst_uv + (size_t)row * gi->stride_bytes,
+                           suv + (size_t)row * s->nv12_stride, gi->width & ~1u);
+            }
+            luma = s->nv12_luma;
+        } else if (nv12_sz <= total_size) {
+            if (s->nv12_cap < nv12_sz) {
+                uint8_t *nb = realloc(s->nv12_buf, nv12_sz);
+                if (nb) {
+                    s->nv12_buf = nb;
+                    s->nv12_cap = nv12_sz;
+                }
+            }
+            if (s->nv12_buf && s->nv12_cap >= nv12_sz) {
+                uint8_t *cy = s->nv12_buf;
+                uint8_t *cuv = cy + y_plane_sz;
+                luma = isp_raw10_to_nv12(&s->isp, s->raw_scratch, raw_w, raw_h, raw_bpl,
+                                         cy, cuv, gi->width, gi->height, gi->stride_bytes);
+                memcpy(dst_y, s->nv12_buf, nv12_sz);
+                s->nv12_w = gi->width;
+                s->nv12_h = gi->height;
+                s->nv12_stride = gi->stride_bytes;
+                s->nv12_luma = luma;
+                s->nv12_valid = true;
+            } else {
+                luma = isp_raw10_to_nv12(&s->isp, s->raw_scratch, raw_w, raw_h, raw_bpl,
+                                         dst_y, dst_uv, gi->width, gi->height, gi->stride_bytes);
+            }
+        } else {
+            luma = isp_raw10_to_nv12(&s->isp, s->raw_scratch, raw_w, raw_h, raw_bpl,
+                                     dst_y, dst_uv, gi->width, gi->height, gi->stride_bytes);
+        }
     } else {
         luma = isp_raw10_to_rgba(&s->isp, s->raw_scratch, raw_w, raw_h, raw_bpl,
                                  (uint8_t *)map, gi->width, gi->height, gi->stride_bytes);
@@ -1059,7 +1144,12 @@ static void *session_worker(void *arg) {
             pthread_mutex_unlock(&s->lock);
 
             if (old_cam) v4l2_cam_close(old_cam);
-            v4l2_cam_t *new_cam = (nst > 0) ? v4l2_cam_open(s->cam_id, mw, mh) : NULL;
+            /* Always stream fast 30fps binned mode for viewfinder; high-res 12.3MP/8MP
+             * stills temporarily switch sensor mode on shutter capture. */
+            uint32_t open_w = (s->cam_id == 0) ? 1920u : 1280u;
+            uint32_t open_h = (s->cam_id == 0) ? 1080u : 720u;
+            (void)mw; (void)mh;
+            v4l2_cam_t *new_cam = (nst > 0) ? v4l2_cam_open(s->cam_id, open_w, open_h) : NULL;
             uint32_t rsz = new_cam ? v4l2_cam_frame_size(new_cam) : 0;
             uint8_t *rscratch = rsz ? malloc(rsz) : NULL;
 
@@ -1090,7 +1180,50 @@ static void *session_worker(void *arg) {
         uint64_t ts_ns = 0;
         bool has_raw = false;
         uint32_t rw = 0, rh = 0, rbpl = 0;
-        if (s->vcam && s->raw_scratch) {
+        bool hi_res_switch = false;
+        uint32_t hi_w = 0, hi_h = 0;
+        float saved_exp = 0.75f, saved_gain = 4.0f, saved_dg = 1.0f;
+        int32_t saved_focus = 512;
+
+        if (s->vcam && req.af_trigger == ACAMERA_CONTROL_AF_TRIGGER_START)
+            v4l2_cam_trigger_af(s->vcam);
+
+        if (s->vcam) {
+            v4l2_cam_get_dims(s->vcam, &rw, &rh, &rbpl);
+            pthread_mutex_lock(&s->lock);
+            for (int i = 0; i < req.num_bufs; i++) {
+                cam_stream_t *st = find_stream(s, req.bufs[i].stream_id);
+                if (st && (st->override_format == HAL_FMT_BLOB_VAL ||
+                           st->override_format == HAL_FMT_RAW16_VAL) &&
+                    ((uint32_t)st->width > rw || (uint32_t)st->height > rh)) {
+                    hi_res_switch = true;
+                    if ((uint32_t)st->width > hi_w) hi_w = (uint32_t)st->width;
+                    if ((uint32_t)st->height > hi_h) hi_h = (uint32_t)st->height;
+                }
+            }
+            pthread_mutex_unlock(&s->lock);
+        }
+
+        if (hi_res_switch && s->vcam) {
+            v4l2_cam_get_ae_state(s->vcam, &saved_exp, &saved_gain, &saved_dg);
+            saved_focus = v4l2_cam_get_focus_pos(s->vcam);
+            v4l2_cam_close(s->vcam);
+            s->vcam = v4l2_cam_open(s->cam_id, hi_w, hi_h);
+            free(s->raw_scratch);
+            s->raw_scratch_sz = s->vcam ? v4l2_cam_frame_size(s->vcam) : 0;
+            s->raw_scratch = s->raw_scratch_sz ? malloc(s->raw_scratch_sz) : NULL;
+            if (s->vcam && s->raw_scratch) {
+                v4l2_cam_set_ae_state(s->vcam, saved_exp, saved_gain, saved_dg);
+                v4l2_cam_set_focus_pos(s->vcam, saved_focus);
+                v4l2_cam_get_dims(s->vcam, &rw, &rh, &rbpl);
+                /* Drop 1 frame so newly applied AE exposure/gain takes effect */
+                uint64_t seq = 0;
+                (void)v4l2_cam_get_frame_next(s->vcam, s->raw_scratch, &seq, &ts_ns, 400);
+                has_raw = v4l2_cam_get_frame_next(s->vcam, s->raw_scratch, &seq, &ts_ns, 500);
+                if (!has_raw)
+                    has_raw = v4l2_cam_get_frame(s->vcam, s->raw_scratch, &ts_ns, 500);
+            }
+        } else if (s->vcam && s->raw_scratch) {
             v4l2_cam_get_dims(s->vcam, &rw, &rh, &rbpl);
             has_raw = v4l2_cam_get_frame(s->vcam, s->raw_scratch, &ts_ns, 500);
         }
@@ -1122,6 +1255,7 @@ static void *session_worker(void *arg) {
         }
 
         pthread_mutex_lock(&s->lock);
+        s->nv12_valid = false;
         for (int i = 0; i < req.num_bufs; i++) {
             if (req.bufs[i].acquire_fence >= 0) {
                 close(req.bufs[i].acquire_fence);
@@ -1142,10 +1276,26 @@ static void *session_worker(void *arg) {
         }
         pthread_mutex_unlock(&s->lock);
 
-        if (got_luma && s->vcam)
+        if (got_luma && s->vcam && !hi_res_switch) {
             v4l2_cam_update_ae(s->vcam, luma);
+            v4l2_cam_update_af(s->vcam, s->isp.focus_score);
+        }
 
         send_capture_result(s, &req, (int64_t)ts_ns, ok_flags);
+
+        if (hi_res_switch) {
+            if (s->vcam) v4l2_cam_close(s->vcam);
+            free(s->raw_scratch);
+            uint32_t pv_w = (s->cam_id == 0) ? 1920u : 1280u;
+            uint32_t pv_h = (s->cam_id == 0) ? 1080u : 720u;
+            s->vcam = v4l2_cam_open(s->cam_id, pv_w, pv_h);
+            s->raw_scratch_sz = s->vcam ? v4l2_cam_frame_size(s->vcam) : 0;
+            s->raw_scratch = s->raw_scratch_sz ? malloc(s->raw_scratch_sz) : NULL;
+            if (s->vcam) {
+                v4l2_cam_set_ae_state(s->vcam, saved_exp, saved_gain, saved_dg);
+                v4l2_cam_set_focus_pos(s->vcam, saved_focus);
+            }
+        }
     }
     return NULL;
 }
@@ -1172,6 +1322,10 @@ static void session_close_internal(cam_session_t *s) {
     free(s->raw_scratch);
     s->raw_scratch = NULL;
     s->raw_scratch_sz = 0;
+    free(s->nv12_buf);
+    s->nv12_buf = NULL;
+    s->nv12_cap = 0;
+    s->nv12_valid = false;
     clear_all_cached_bufs(s);
     if (s->cb) {
         g_ndk.AIBinder_decStrong(s->cb);
@@ -1294,7 +1448,10 @@ static int32_t handle_default_request_settings(cam_session_t *s, const AParcel *
     uint8_t ctrl_mode = ACAMERA_CONTROL_MODE_AUTO;
     uint8_t ae_mode = ACAMERA_CONTROL_AE_MODE_ON;
     uint8_t awb_mode = ACAMERA_CONTROL_AWB_MODE_AUTO;
-    uint8_t af_mode = ACAMERA_CONTROL_AF_MODE_OFF;
+    uint8_t af_mode = (s->cam_id == 0)
+        ? ((tmpl == 3) ? ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                       : ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        : ACAMERA_CONTROL_AF_MODE_OFF;
     uint8_t flash_mode = ACAMERA_FLASH_MODE_OFF;
     uint8_t ab_mode = ACAMERA_CONTROL_AE_ANTIBANDING_MODE_AUTO;
     int32_t fps[2] = { 15, 30 };
@@ -1390,11 +1547,18 @@ static void parse_settings_meta(cam_session_t *s, const AParcel *in) {
             float zr = e.data.f[0];
             if (zr >= 1.0f && zr <= 4.0f) s->last_zoom_ratio = zr;
         }
+        if (g_meta.find_ro_entry(cm, ACAMERA_CONTROL_AF_MODE, &e) == 0 && e.count >= 1)
+            s->last_af_mode = e.data.u8[0];
+        if (g_meta.find_ro_entry(cm, ACAMERA_CONTROL_AF_TRIGGER, &e) == 0 && e.count >= 1)
+            s->pending_af_trigger = e.data.u8[0];
         if (g_meta.find_ro_entry(cm, ACAMERA_SCALER_CROP_REGION, &e) == 0 && e.count >= 4) {
-            s->last_crop[0] = e.data.i32[0];
-            s->last_crop[1] = e.data.i32[1];
-            s->last_crop[2] = e.data.i32[2];
-            s->last_crop[3] = e.data.i32[3];
+            int32_t c0 = e.data.i32[0], c1 = e.data.i32[1], c2 = e.data.i32[2], c3 = e.data.i32[3];
+            if (c2 > 0 && c3 > 0) {
+                s->last_crop[0] = c0;
+                s->last_crop[1] = c1;
+                s->last_crop[2] = c2;
+                s->last_crop[3] = c3;
+            }
         }
     }
     free(arr.data);
@@ -1423,6 +1587,8 @@ static int32_t handle_process_capture_request(cam_session_t *s, const AParcel *i
         parse_settings_meta(s, in); /* CameraMetadata settings */
         req.jpeg_orientation = s->last_jpeg_orient;
         req.jpeg_quality = s->last_jpeg_quality;
+        req.af_trigger = s->pending_af_trigger;
+        s->pending_af_trigger = 0;
         req.zoom_ratio = s->last_zoom_ratio;
         memcpy(req.crop, s->last_crop, sizeof(req.crop));
         skip_parcelable(in); /* StreamBuffer inputBuffer */
@@ -1863,6 +2029,8 @@ static bool resolve_libs(void) {
         { "get_camera_metadata_size", (void **)&g_meta.get_size },
         { "free_camera_metadata", (void **)&g_meta.free_meta },
         { "find_camera_metadata_ro_entry", (void **)&g_meta.find_ro_entry },
+        { "get_camera_metadata_entry_count", (void **)&g_meta.get_entry_count },
+        { "get_camera_metadata_ro_entry", (void **)&g_meta.get_ro_entry },
     };
     for (size_t i = 0; i < sizeof(msyms) / sizeof(msyms[0]); i++) {
         *msyms[i].slot = dlsym(mlib, msyms[i].name);

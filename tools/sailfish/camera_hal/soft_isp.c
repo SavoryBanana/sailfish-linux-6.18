@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,20 +45,39 @@ void isp_init(isp_state_t *st, bool swap_rb) {
 }
 
 static void resolve_crop(const isp_state_t *st, uint32_t raw_w, uint32_t raw_h,
+                         uint32_t dst_w, uint32_t dst_h,
                          uint32_t *cx, uint32_t *cy, uint32_t *cw, uint32_t *ch) {
     uint32_t x = 0, y = 0, w = raw_w, h = raw_h;
-    if (st->crop_w > 0 && st->crop_h > 0 && st->crop_w < raw_w && st->crop_h < raw_h) {
+    if (st->crop_w > 0 && st->crop_h > 0 && (st->crop_w < raw_w || st->crop_h < raw_h)) {
         x = st->crop_x;
         y = st->crop_y;
-        w = st->crop_w;
-        h = st->crop_h;
-    } else if (st->zoom_ratio > 1.01f) {
+        w = st->crop_w < raw_w ? st->crop_w : raw_w;
+        h = st->crop_h < raw_h ? st->crop_h : raw_h;
+    }
+    if (st->zoom_ratio > 1.01f) {
         float z = st->zoom_ratio;
         if (z > 4.0f) z = 4.0f;
-        w = (uint32_t)((float)raw_w / z);
-        h = (uint32_t)((float)raw_h / z);
-        x = (raw_w - w) >> 1;
-        y = (raw_h - h) >> 1;
+        uint32_t nw = (uint32_t)((float)w / z);
+        uint32_t nh = (uint32_t)((float)h / z);
+        x += (w - nw) >> 1;
+        y += (h - nh) >> 1;
+        w = nw;
+        h = nh;
+    }
+    /* Match destination aspect ratio via center-crop so 16:9 sensor -> 4:3 preview
+     * (or 4:3 sensor -> 16:9 video) never stretches. */
+    if (dst_w > 0 && dst_h > 0) {
+        uint64_t lhs = (uint64_t)w * dst_h;
+        uint64_t rhs = (uint64_t)h * dst_w;
+        if (lhs > rhs + dst_h) {
+            uint32_t nw = (uint32_t)(rhs / dst_h);
+            x += (w - nw) >> 1;
+            w = nw;
+        } else if (rhs > lhs + dst_w) {
+            uint32_t nh = (uint32_t)(lhs / dst_w);
+            y += (h - nh) >> 1;
+            h = nh;
+        }
     }
     if (w < 64) w = 64;
     if (h < 64) h = 64;
@@ -262,64 +282,91 @@ float isp_raw10_to_rgba(isp_state_t *st,
     return luma_cnt ? ((float)luma_sum / (float)luma_cnt) : 115.0f;
 }
 
-float isp_raw10_to_nv12(isp_state_t *st,
-                        const uint8_t *raw, uint32_t raw_w, uint32_t raw_h, uint32_t raw_bpl,
-                        uint8_t *dst_y, uint8_t *dst_uv,
-                        uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride) {
-    ensure_lut();
-    update_awb(st, raw, raw_w, raw_h, raw_bpl);
+typedef struct {
+    const uint8_t *raw;
+    uint32_t raw_w, raw_h, raw_bpl;
+    uint8_t *dst_y, *dst_uv;
+    uint32_t dst_w, dst_h, dst_stride;
+    const uint32_t *x_off;
+    uint32_t cy, ch, max_sy;
+    uint32_t dy_start, dy_end;
+    int rg, gg, bg;
+    bool swap_rb;
+    uint64_t luma_sum;
+    uint32_t luma_cnt;
+    uint32_t clip_cnt;
+    uint64_t focus_sum;
+    uint32_t focus_cnt;
+} nv12_slice_t;
 
-    float dg = st->dig_gain >= 0.5f ? st->dig_gain : 1.0f;
-    int rg = (int)(st->r_gain * dg * 256.0f);
-    int gg = (int)(dg * 256.0f);
-    int bg = (int)(st->b_gain * dg * 256.0f);
-    bool swap_rb = st->swap_rb;
-    uint64_t luma_sum = 0;
-    uint32_t luma_cnt = 0;
-    uint32_t clip_cnt = 0;
+static void *nv12_slice_worker(void *arg) {
+    nv12_slice_t *a = (nv12_slice_t *)arg;
+    const uint8_t *raw = a->raw;
+    uint32_t raw_w = a->raw_w, raw_bpl = a->raw_bpl;
+    uint8_t *dst_y = a->dst_y, *dst_uv = a->dst_uv;
+    uint32_t dst_w = a->dst_w, dst_h = a->dst_h, dst_stride = a->dst_stride;
+    const uint32_t *x_off = a->x_off;
+    uint32_t cy = a->cy, ch = a->ch, max_sy = a->max_sy;
+    int rg = a->rg, gg = a->gg, bg = a->bg;
+    bool swap_rb = a->swap_rb;
 
     uint8_t *yrow = malloc(dst_w);
     uint8_t *uvrow = malloc(dst_w);
-    uint32_t *x_off = malloc((size_t)dst_w * sizeof(uint32_t));
-    if (!yrow || !uvrow || !x_off) {
+    if (!yrow || !uvrow) {
         free(yrow);
         free(uvrow);
-        free(x_off);
-        return 100.0f;
+        return NULL;
     }
 
-    uint32_t cx, cy, cw, ch;
-    resolve_crop(st, raw_w, raw_h, &cx, &cy, &cw, &ch);
-    uint32_t max_sx = (raw_w >= 2) ? (raw_w - 2) : 0;
-    uint32_t max_sy = (raw_h >= 2) ? (raw_h - 2) : 0;
-    for (uint32_t dx = 0; dx < dst_w; dx++) {
-        uint32_t sx = (cx + (uint32_t)((uint64_t)dx * cw / dst_w)) & ~1u;
-        if (sx > max_sx) sx = max_sx;
-        x_off[dx] = sx;
-    }
+    uint64_t luma_sum = 0;
+    uint32_t luma_cnt = 0;
+    uint32_t clip_cnt = 0;
+    uint64_t focus_sum = 0;
+    uint32_t focus_cnt = 0;
+    uint32_t fx0 = (dst_w * 3) / 10, fx1 = (dst_w * 7) / 10;
+    uint32_t fy0 = (dst_h * 3) / 10, fy1 = (dst_h * 7) / 10;
+    uint32_t prev_sy = UINT32_MAX;
+    bool prev_had_uv = false;
 
-    for (uint32_t dy = 0; dy < dst_h; dy++) {
+    for (uint32_t dy = a->dy_start; dy < a->dy_end; dy++) {
         uint32_t sy = (cy + (uint32_t)((uint64_t)dy * ch / dst_h)) & ~1u;
         if (sy > max_sy) sy = max_sy;
         bool do_uv = ((dy & 1u) == 0);
+        if (sy == prev_sy && (!do_uv || prev_had_uv)) {
+            memcpy(dst_y + (size_t)dy * dst_stride, yrow, dst_w);
+            if (do_uv) {
+                uint32_t uvw = dst_w & ~1u;
+                memcpy(dst_uv + (size_t)(dy >> 1) * dst_stride,
+                       dst_uv + (size_t)((dy >> 1) - 1) * dst_stride, uvw);
+            }
+            continue;
+        }
+        uint32_t prev_sx = UINT32_MAX;
+        int last_R = 0, last_G = 0, last_B = 0, last_Y = 16;
         for (uint32_t dx = 0; dx < dst_w; dx++) {
-            int r, g, b;
-            sample_quad(raw, raw_w, raw_bpl, x_off[dx], sy, swap_rb, &r, &g, &b);
-            uint8_t R8, G8, B8;
-            tone_rgb((r * rg) >> 8, (g * gg) >> 8, (b * bg) >> 8, &R8, &G8, &B8);
-            int R = R8, G = G8, B = B8;
-
-            int Y = ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
-            if (Y < 0) Y = 0;
-            if (Y > 255) Y = 255;
+            uint32_t sx = x_off[dx];
+            int R, G, B, Y;
+            if (sx == prev_sx) {
+                R = last_R; G = last_G; B = last_B; Y = last_Y;
+            } else {
+                int r, g, b;
+                sample_quad(raw, raw_w, raw_bpl, sx, sy, swap_rb, &r, &g, &b);
+                uint8_t R8, G8, B8;
+                tone_rgb((r * rg) >> 8, (g * gg) >> 8, (b * bg) >> 8, &R8, &G8, &B8);
+                R = R8; G = G8; B = B8;
+                Y = ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
+                if (Y < 0) Y = 0;
+                if (Y > 255) Y = 255;
+                prev_sx = sx;
+                last_R = R; last_G = G; last_B = B; last_Y = Y;
+            }
             yrow[dx] = (uint8_t)Y;
 
             if (do_uv && (dx & 1u) == 0 && dx + 1 < dst_w) {
                 int U = ((-38 * R - 74 * G + 112 * B + 128) >> 8);
                 int V = ((112 * R - 94 * G - 18 * B + 128) >> 8);
-                /* Dark-shadow chroma noise suppression: attenuate color speckles when Y < 44 */
                 if (Y < 44) {
-                    int w = (Y > 16) ? (Y - 16) : 0; /* 0..28 */
+                    int w = (Y > 16) ? (Y - 16) : 0;
                     U = (U * w) / 28;
                     V = (V * w) / 28;
                 }
@@ -336,8 +383,14 @@ float isp_raw10_to_nv12(isp_state_t *st,
             }
         }
         memcpy(dst_y + (size_t)dy * dst_stride, yrow, dst_w);
+        if ((dy & 3u) == 0 && dy >= fy0 && dy < fy1 && fx1 > fx0 + 4) {
+            for (uint32_t dx = fx0 + 2; dx < fx1; dx += 2) {
+                int d = (int)yrow[dx] - (int)yrow[dx - 2];
+                focus_sum += (uint64_t)(d * d);
+                focus_cnt++;
+            }
+        }
         if (do_uv) {
-            /* Fast 3-tap horizontal chroma smoothing (kills remaining RGB noise dots) */
             uint32_t uvw = dst_w & ~1u;
             uint8_t *duv = dst_uv + (size_t)(dy >> 1) * dst_stride;
             if (uvw >= 6) {
@@ -351,11 +404,96 @@ float isp_raw10_to_nv12(isp_state_t *st,
                 memcpy(duv, uvrow, uvw);
             }
         }
+        prev_sy = sy;
+        prev_had_uv = do_uv;
     }
 
-    free(x_off);
     free(yrow);
     free(uvrow);
+    a->luma_sum = luma_sum;
+    a->luma_cnt = luma_cnt;
+    a->clip_cnt = clip_cnt;
+    a->focus_sum = focus_sum;
+    a->focus_cnt = focus_cnt;
+    return NULL;
+}
+
+float isp_raw10_to_nv12(isp_state_t *st,
+                        const uint8_t *raw, uint32_t raw_w, uint32_t raw_h, uint32_t raw_bpl,
+                        uint8_t *dst_y, uint8_t *dst_uv,
+                        uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride) {
+    ensure_lut();
+    update_awb(st, raw, raw_w, raw_h, raw_bpl);
+
+    float dg = st->dig_gain >= 0.5f ? st->dig_gain : 1.0f;
+    int rg = (int)(st->r_gain * dg * 256.0f);
+    int gg = (int)(dg * 256.0f);
+    int bg = (int)(st->b_gain * dg * 256.0f);
+
+    uint32_t *x_off = malloc((size_t)dst_w * sizeof(uint32_t));
+    if (!x_off) return 100.0f;
+
+    uint32_t cx, cy, cw, ch;
+    resolve_crop(st, raw_w, raw_h, dst_w, dst_h, &cx, &cy, &cw, &ch);
+    uint32_t max_sx = (raw_w >= 2) ? (raw_w - 2) : 0;
+    uint32_t max_sy = (raw_h >= 2) ? (raw_h - 2) : 0;
+    for (uint32_t dx = 0; dx < dst_w; dx++) {
+        uint32_t sx = (cx + (uint32_t)((uint64_t)dx * cw / dst_w)) & ~1u;
+        if (sx > max_sx) sx = max_sx;
+        x_off[dx] = sx;
+    }
+
+    nv12_slice_t s0 = {
+        .raw = raw, .raw_w = raw_w, .raw_h = raw_h, .raw_bpl = raw_bpl,
+        .dst_y = dst_y, .dst_uv = dst_uv,
+        .dst_w = dst_w, .dst_h = dst_h, .dst_stride = dst_stride,
+        .x_off = x_off, .cy = cy, .ch = ch, .max_sy = max_sy,
+        .dy_start = 0, .dy_end = dst_h,
+        .rg = rg, .gg = gg, .bg = bg, .swap_rb = st->swap_rb,
+    };
+
+    uint64_t luma_sum = 0;
+    uint32_t luma_cnt = 0;
+    uint32_t clip_cnt = 0;
+    uint64_t focus_sum = 0;
+    uint32_t focus_cnt = 0;
+
+    if (dst_h >= 480) {
+        uint32_t mid = (dst_h >> 1) & ~1u;
+        nv12_slice_t s1 = s0;
+        s0.dy_end = mid;
+        s1.dy_start = mid;
+        s1.dy_end = dst_h;
+        pthread_t th;
+        if (pthread_create(&th, NULL, nv12_slice_worker, &s1) == 0) {
+            nv12_slice_worker(&s0);
+            pthread_join(th, NULL);
+            luma_sum = s0.luma_sum + s1.luma_sum;
+            luma_cnt = s0.luma_cnt + s1.luma_cnt;
+            clip_cnt = s0.clip_cnt + s1.clip_cnt;
+            focus_sum = s0.focus_sum + s1.focus_sum;
+            focus_cnt = s0.focus_cnt + s1.focus_cnt;
+        } else {
+            s0.dy_end = dst_h;
+            nv12_slice_worker(&s0);
+            luma_sum = s0.luma_sum;
+            luma_cnt = s0.luma_cnt;
+            clip_cnt = s0.clip_cnt;
+            focus_sum = s0.focus_sum;
+            focus_cnt = s0.focus_cnt;
+        }
+    } else {
+        nv12_slice_worker(&s0);
+        luma_sum = s0.luma_sum;
+        luma_cnt = s0.luma_cnt;
+        clip_cnt = s0.clip_cnt;
+        focus_sum = s0.focus_sum;
+        focus_cnt = s0.focus_cnt;
+    }
+
+    st->focus_score = focus_cnt ? ((float)focus_sum / (float)focus_cnt) : 0.0f;
+
+    free(x_off);
     if (!luma_cnt) return 100.0f;
     float avg = (float)luma_sum / (float)luma_cnt;
     /* Highlight protection: if >6% of sampled pixels are clipped, bias luma up so AE pulls back */
@@ -704,7 +842,7 @@ float isp_raw10_to_jpeg_burst(isp_state_t *st,
 
     /* Resolve digital zoom / crop region; use 1:1 center-crop at 1x when raw is ~dst */
     uint32_t zcx, zcy, zcw, zch;
-    resolve_crop(st, raw_w, raw_h, &zcx, &zcy, &zcw, &zch);
+    resolve_crop(st, raw_w, raw_h, dst_w, dst_h, &zcx, &zcy, &zcw, &zch);
     bool crop_1to1 = (zcw == raw_w && zch == raw_h &&
                       raw_w >= dst_w && raw_h >= dst_h &&
                       raw_w <= dst_w + 160 && raw_h <= dst_h + 160);

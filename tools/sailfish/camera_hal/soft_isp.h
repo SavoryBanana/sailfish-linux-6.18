@@ -14,6 +14,7 @@ typedef struct {
     uint32_t crop_y;
     uint32_t crop_w;  /* 0 = full sensor */
     uint32_t crop_h;
+    float focus_score;
     bool initialized;
     bool swap_rb; /* false = RGGB, true = BGGR */
 } isp_state_t;
