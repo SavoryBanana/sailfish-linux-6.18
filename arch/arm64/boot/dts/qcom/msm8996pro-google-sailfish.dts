@@ -50,6 +50,31 @@
 		};
 	};
 
+	cam1_vana_2p8: cam1-vana-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vana_2p8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_rear_vana_default>;
+	};
+
+	cam2_vana_2p8: cam2-vana-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_vana_2p8";
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+		gpio = <&pm8994_gpios 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		vin-supply = <&vreg_l17a_3p3>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_vana_default>;
+	};
+
 	firmware {
 		android {
 			compatible = "android,firmware";
@@ -392,8 +417,10 @@
 			   <MMAGIC_CAMSS_NOC_CFG_AHB_CLK>,
 			   <MMAGIC_VIDEO_AXI_CLK>,
 			   <MMAGIC_VIDEO_NOC_CFG_AHB_CLK>;
-	/delete-property/ assigned-clocks;
-	/delete-property/ assigned-clock-rates;
+	/* Configure MMPLL3 to 1040 MHz so Venus video_core_clk can scale to 346.6 / 520 MHz
+	 * (without this, MMPLL3 stays at 0 Hz and Venus stalls whenever scaling above 150 MHz). */
+	assigned-clocks = <&mmcc MMPLL3_PLL>;
+	assigned-clock-rates = <1040000000>;
 	status = "okay";
 };
 
@@ -586,15 +613,99 @@
 };
 
 &camss {
-	status = "disabled";
+	/delete-property/ power-domains;
+	status = "okay";
+	vdda-supply = <&vreg_l2a_1p25>;
+
+	ports {
+		port@0 {
+			reg = <0>;
+			csiphy0_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx378_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			csiphy1_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx179_ep>;
+			};
+		};
+	};
 };
 
 &cci {
-	status = "disabled";
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&cci_i2c0 {
+	camera@1a {
+		compatible = "sony,imx378";
+		reg = <0x1a>;
+
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		clock-names = "xclk";
+		clock-frequency = <24000000>;
+
+		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+		vdig-supply = <&vreg_l3a_1p1>;
+		vio-supply = <&vreg_l14a_1p8>;
+		vana-supply = <&cam1_vana_2p8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_rear_mclk &cam_rear_rst>;
+
+		rotation = <90>;
+		orientation = <1>;
+
+		port {
+			imx378_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	camera@10 {
+		compatible = "sony,imx179";
+		reg = <0x10>;
+
+		clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		clock-names = "xclk";
+		clock-frequency = <24000000>;
+
+		reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
+		vdig-supply = <&vreg_l11a_1p2>;
+		vio-supply = <&vreg_l14a_1p8>;
+		vana-supply = <&cam2_vana_2p8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_mclk &cam_front_rst>;
+
+		rotation = <270>;
+		orientation = <0>;
+
+		port {
+			imx179_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <324000000 170000000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
 };
 
 &vfe_smmu {
-	status = "disabled";
+	/delete-property/ power-domains;
+	status = "okay";
 };
 
 &lpass_q6_smmu {
@@ -691,10 +802,20 @@
 			regulator-max-microvolt = <1250000>;
 		};
 
+		vreg_l3a_1p1: l3 {
+			regulator-min-microvolt = <1100000>;
+			regulator-max-microvolt = <1100000>;
+		};
+
 		vreg_l6a_1p8: l6 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-always-on;
+		};
+
+		vreg_l11a_1p2: l11 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
 		};
 
 		vreg_l12a_1p8: l12 {
@@ -981,6 +1102,16 @@
 	audio_mclk: divclk1-state {
 		pins = "gpio15";
 		function = PMIC_GPIO_FUNC_FUNC1;
+		power-source = <PM8994_GPIO_S4>;
+	};
+
+	cam_front_vana_default: cam-front-vana-state {
+		pins = "gpio14";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		drive-push-pull;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		power-source = <PM8994_GPIO_S4>;
 	};
 };
@@ -1364,6 +1495,41 @@
 		drive-strength = <2>;
 		bias-disable;
 		output-high;
+	};
+
+	cam_rear_mclk: cam-rear-mclk-state {
+		pins = "gpio13";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear_rst: cam-rear-rst-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear_vana_default: cam-rear-vana-state {
+		pins = "gpio49";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_mclk: cam-front-mclk-state {
+		pins = "gpio14";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_rst: cam-front-rst-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 };
 

@@ -3687,6 +3687,28 @@ static int mmcc_msm8996_probe(struct platform_device *pdev)
 		pr_info("MMCC: VENUS_GDSC uncollapsed, status(0x1024)=0x%08x\n", val);
 		regmap_read(regmap, 0x1040, &val);
 		pr_info("MMCC: VENUS_CORE0_GDSC status(0x1040)=0x%08x\n", val);
+
+		/*
+		 * Un-collapse MMAGIC_CAMSS, CAMSS, VFE0, and VFE1 GDSCs and
+		 * enable MMAGIC_CAMSS AXI + NOC CFG AHB clocks so VFE SMMU,
+		 * CCI, and CAMSS registers are accessible (since .gdscs = NULL).
+		 */
+		regmap_update_bits(regmap, 0x3c4c, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x3c44, BIT(0), BIT(0));
+		regmap_update_bits(regmap, 0x3c48, BIT(0), BIT(0));
+		regmap_update_bits(regmap, 0x34a0, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x36bc, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x36c4, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x3664, BIT(0), 0);
+		regmap_update_bits(regmap, 0x3674, BIT(0), 0);
+		udelay(100);
+		regmap_update_bits(regmap, 0x36a8, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		regmap_update_bits(regmap, 0x36ac, BIT(14) | BIT(13), BIT(14) | BIT(13));
+		udelay(10);
+		regmap_read(regmap, 0x34a0, &val);
+		pr_info("MMCC: CAMSS_GDSC uncollapsed, status(0x34a0)=0x%08x\n", val);
 	}
 	return ret;
 }

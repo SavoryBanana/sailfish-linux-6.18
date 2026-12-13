@@ -4036,8 +4036,8 @@ static int camss_configure_pd(struct camss *camss)
 						      "power-domains",
 						      "#power-domain-cells");
 	if (camss->genpd_num < 0) {
-		dev_err(dev, "Power domains are not defined for camss\n");
-		return camss->genpd_num;
+		camss->genpd_num = 0;
+		return 0;
 	}
 
 	/*
@@ -4098,7 +4098,8 @@ static int camss_configure_pd(struct camss *camss)
 	return 0;
 
 fail_pm:
-	dev_pm_domain_detach(camss->genpd, true);
+	if (camss->genpd)
+		dev_pm_domain_detach(camss->genpd, true);
 
 	return ret;
 }
@@ -4138,7 +4139,8 @@ static void camss_genpd_cleanup(struct camss *camss)
 	if (camss->genpd_link)
 		device_link_del(camss->genpd_link);
 
-	dev_pm_domain_detach(camss->genpd, true);
+	if (camss->genpd)
+		dev_pm_domain_detach(camss->genpd, true);
 }
 
 /*
