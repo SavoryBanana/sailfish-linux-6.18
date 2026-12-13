@@ -30,6 +30,7 @@
 #include <linux/fscrypt.h>
 
 static bool g_data_persistent = false;
+static bool g_a17_vendor = false;
 
 static void write_str(const char *path, const char *val) {
     int fd = open(path, O_WRONLY);
@@ -1665,6 +1666,43 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
     mount("/dev/sda31", "/mnt/vendor_a", "ext4", MS_RDONLY, NULL);
+    if (access("/mnt/vendor_a/etc/.sailfish_a17_vendor", F_OK) == 0 &&
+        access("/mnt/vendor_a/sailfish", F_OK) == 0) {
+        g_a17_vendor = true;
+        mkdir("/tools", 0755);
+        mount("tmpfs", "/tools", "tmpfs", 0, "mode=0755,uid=0,gid=0");
+        DIR *td = opendir("/mnt/vendor_a/sailfish");
+        if (td) {
+            struct dirent *de;
+            while ((de = readdir(td)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char src[256], dst[256];
+                snprintf(src, sizeof(src), "/mnt/vendor_a/sailfish/%s", de->d_name);
+                snprintf(dst, sizeof(dst), "/tools/%s", de->d_name);
+                if (strcmp(de->d_name, "firmware") == 0) {
+                    mkdir("/tools/firmware", 0755);
+                    mkdir("/tools/firmware/ath10k", 0755);
+                    mkdir("/tools/firmware/ath10k/QCA6174", 0755);
+                    mkdir("/tools/firmware/ath10k/QCA6174/hw3.0", 0755);
+                    copy_file("/mnt/vendor_a/sailfish/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin",
+                              "/tools/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin");
+                    copy_file("/mnt/vendor_a/sailfish/firmware/ath10k/QCA6174/hw3.0/board.bin",
+                              "/tools/firmware/ath10k/QCA6174/hw3.0/board.bin");
+                    copy_file("/mnt/vendor_a/sailfish/firmware/regulatory.db",
+                              "/tools/firmware/regulatory.db");
+                    copy_file("/mnt/vendor_a/sailfish/firmware/regulatory.db.p7s",
+                              "/tools/firmware/regulatory.db.p7s");
+                    symlink("/tools/firmware/ath10k", "/lib/firmware/ath10k");
+                    symlink("/tools/firmware/regulatory.db", "/lib/firmware/regulatory.db");
+                    symlink("/tools/firmware/regulatory.db.p7s", "/lib/firmware/regulatory.db.p7s");
+                } else {
+                    symlink(src, dst);
+                }
+            }
+            closedir(td);
+        }
+        usb_write("[+] Automated: Linked Android 17 vendor.img (/vendor/sailfish -> /tools)\n");
+    }
     stage_oem_wifi_board_data();
     stage_oem_bt_firmware();
     stage_oem_modem_firmware();
@@ -1708,11 +1746,12 @@ static bool prepare_android_rootfs(bool for_shell) {
     set_selinux_label("/mnt/system_a/data/misc/gatekeeper", "u:object_r:gatekeeper_data_file:s0");
 
     /* Preferred: Mesa Freedreno (gallium/msm) real GLES driver.
-     * Build a tmpfs copy of /vendor/lib64/egl, overlay the Mesa libs (named *_adreno.so so
-     * ro.hardware.egl=adreno keeps working) plus libgallium_dri.so (found via RUNPATH=$ORIGIN),
-     * then bind it over the read-only vendor egl directory. */
-    bool mesa_installed = false;
-    if (access("/tools/mesa/libgallium_dri.so", F_OK) == 0 &&
+     * On sailfish-android17-mainline-v1 vendor.img, 64-bit & 32-bit Mesa Freedreno
+     * and libadreno_utils.so are already installed directly in /vendor/lib{64,}/egl —
+     * skip the 18 MiB tmpfs copy! */
+    bool mesa_installed = g_a17_vendor;
+    if (!g_a17_vendor &&
+        access("/tools/mesa/libgallium_dri.so", F_OK) == 0 &&
         access("/mnt/system_a/vendor/lib64/egl", F_OK) == 0) {
         mkdir("/mesa_egl", 0755);
         if (mount("tmpfs", "/mesa_egl", "tmpfs", 0, "mode=0755") == 0) {
@@ -2368,6 +2407,7 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    start sailfish_allocator_aidl\n"
         "    start sailfish_composer3_aidl\n"
         "    start sailfish_power_aidl\n"
+        "    start sailfish_health_aidl\n"
         "    start sailfish_sensors_aidl\n"
         "    start sailfish_bluetooth_aidl\n"
         "\n"
@@ -2375,6 +2415,7 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    start sailfish_allocator_aidl\n"
         "    start sailfish_composer3_aidl\n"
         "    start sailfish_power_aidl\n"
+        "    start sailfish_health_aidl\n"
         "    start sailfish_sensors_aidl\n"
         "    start sailfish_bluetooth_aidl\n"
         "\n"
@@ -2408,6 +2449,12 @@ static bool prepare_android_rootfs(bool for_shell) {
         "\n"
         "service sailfish_power_aidl /system/bin/android.hardware.power-service.sailfish\n"
         "    interface aidl android.hardware.power.IPower/default\n"
+        "    class hal\n"
+        "    user root\n"
+        "    group system\n"
+        "\n"
+        "service sailfish_health_aidl /system/bin/android.hardware.health-service.sailfish\n"
+        "    interface aidl android.hardware.health.IHealth/default\n"
         "    class hal\n"
         "    user root\n"
         "    group system\n"
@@ -2836,6 +2883,28 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
+    /* Automated: Install AIDL Health HAL binary (IHealth/default over smbb-bif/usbin) */
+    if (access("/tools/health_hal", F_OK) == 0) {
+        const char *hlth_dst = "/mnt/system_a/system/bin/android.hardware.health-service.sailfish";
+        const char *hlth_lbl = "u:object_r:hal_health_default_exec:s0";
+        umount_all(hlth_dst);
+        unlink(hlth_dst);
+        if (copy_file("/tools/health_hal", hlth_dst)) {
+            chmod(hlth_dst, 0755);
+            set_selinux_label(hlth_dst, hlth_lbl);
+            usb_write("[+] Automated: Installed /system/bin/android.hardware.health-service.sailfish\n");
+        } else if (copy_file("/tools/health_hal", "/tmp/health_hal")) {
+            chmod("/tmp/health_hal", 0755);
+            set_selinux_label("/tmp/health_hal", hlth_lbl);
+            int hfd = open(hlth_dst, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (hfd >= 0) close(hfd);
+            if (bind_mount_clean("/tmp/health_hal", hlth_dst) == 0) {
+                set_selinux_label(hlth_dst, hlth_lbl);
+                usb_write("[+] Automated: Bind-mounted /system/bin/android.hardware.health-service.sailfish\n");
+            }
+        }
+    }
+
     /* Automated: Install AIDL Vibrator HAL (IVibrator/default over PMI8994 SPMI haptics) */
     if (access("/tools/vibrator_hal", F_OK) == 0) {
         const char *vib_dst = "/mnt/system_a/system/bin/android.hardware.vibrator-service.sailfish";
@@ -3013,7 +3082,7 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
-    /* Automated: Overlay media_codecs.xml (codec2_hal binary is staged in /mnt/vendor/sailfish_bin tmpfs) */
+    /* Automated: Overlay media_codecs.xml */
     if (access("/tools/codec2_hal", F_OK) == 0) {
         umount_all("/mnt/system_a/system/bin/android.hardware.media.c2-service.sailfish");
         unlink("/mnt/system_a/system/bin/android.hardware.media.c2-service.sailfish");
@@ -3146,6 +3215,10 @@ static bool prepare_android_rootfs(bool for_shell) {
                 copy_file("/tools/android.hardware.power.xml", "/tmp/vintf_manifest/android.hardware.power.xml");
                 set_selinux_label("/tmp/vintf_manifest/android.hardware.power.xml", "u:object_r:system_file:s0");
             }
+            if (access("/tools/android.hardware.health.xml", F_OK) == 0) {
+                copy_file("/tools/android.hardware.health.xml", "/tmp/vintf_manifest/android.hardware.health.xml");
+                set_selinux_label("/tmp/vintf_manifest/android.hardware.health.xml", "u:object_r:system_file:s0");
+            }
             if (access("/tools/android.hardware.sensors.xml", F_OK) == 0) {
                 copy_file("/tools/android.hardware.sensors.xml", "/tmp/vintf_manifest/android.hardware.sensors.xml");
                 set_selinux_label("/tmp/vintf_manifest/android.hardware.sensors.xml", "u:object_r:system_file:s0");
@@ -3192,9 +3265,7 @@ static bool prepare_android_rootfs(bool for_shell) {
         }
     }
 
-    /* Automated: Overlay /vendor/etc/vintf/manifest.xml with only active HIDL HALs
-     * so hwservicemanager never advertises stubbed HALs (wifi, soundtrigger, etc.)
-     * that would crash system_server threads via NoSuchElementException. */
+    /* Automated: Overlay /vendor/etc/vintf/manifest.xml with only active HIDL HALs */
     if (access("/mnt/system_a/vendor/etc/vintf/manifest.xml", F_OK) == 0) {
         const char *vendor_manifest_xml =
             "<manifest version=\"1.0\" type=\"device\" target-level=\"2\">\n"
@@ -3307,6 +3378,11 @@ static bool prepare_android_rootfs(bool for_shell) {
             "        <name>android.hardware.media.c2</name>\n"
             "        <version>3</version>\n"
             "        <fqname>IComponentStore/default</fqname>\n"
+            "    </hal>\n"
+            "    <hal format=\"aidl\">\n"
+            "        <name>android.hardware.health</name>\n"
+            "        <version>1</version>\n"
+            "        <fqname>IHealth/default</fqname>\n"
             "    </hal>\n"
             "    <hal format=\"aidl\">\n"
             "        <name>android.hardware.biometrics.fingerprint</name>\n"
@@ -3787,13 +3863,7 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    hwc_restarted=0\n"
                     "    bootanim_stopped=0\n"
                     "    qservice_up=0\n"
-                    "    if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
-                    "        /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
-                    "    fi\n"
                     "    while true; do\n"
-                    "        if ! pgrep -f android.hardware.power-service.sailfish >/dev/null 2>&1; then\n"
-                    "            /system/bin/android.hardware.power-service.sailfish >/dev/null 2>&1 &\n"
-                    "        fi\n"
                     "        boot_done=\"$(getprop sys.boot_completed)\"\n"
                     "        if [ \"$boot_done\" != \"1\" ]; then\n"
                     "            chown system:system /dev/block/loop95 2>/dev/null || true\n"

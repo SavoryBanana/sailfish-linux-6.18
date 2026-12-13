@@ -41,8 +41,11 @@ elif [ -f "/lib/firmware/qcom/apq8096/a530_zap.mbn.zst" ]; then
 fi
 
 # Stage Android 17 graphics compatibility shims and manifests
-echo "[+] Staging Android 17 graphics compatibility shims into initramfs"
+# Set LEAN_BOOT=1 when pairing with out/vendor.img (moves Mesa + HALs out of initramfs)
+LEAN_BOOT="${LEAN_BOOT:-0}"
+echo "[+] Staging Android 17 graphics compatibility shims into initramfs (LEAN_BOOT=$LEAN_BOOT)"
 mkdir -p "$OUT_DIR/initramfs_root/tools"
+if [ "$LEAN_BOOT" != "1" ]; then
 cp "$SCRIPT_DIR/egl_shim/libEGL_adreno_shim.so" "$OUT_DIR/initramfs_root/tools/libEGL_adreno_shim.so"
 # Mesa Freedreno GLES driver (built + staged by tools/sailfish/mesa/stage_mesa.sh).
 # When present, init.c prefers it over the mock EGL shim.
@@ -103,6 +106,11 @@ chmod +x "$OUT_DIR/initramfs_root/tools/wrap_preload"
 "$SCRIPT_DIR/power_hal/build.sh"
 cp "$SCRIPT_DIR/power_hal/power_hal" "$OUT_DIR/initramfs_root/tools/power_hal"
 chmod +x "$OUT_DIR/initramfs_root/tools/power_hal"
+
+chmod +x "$SCRIPT_DIR/health_hal/build.sh"
+"$SCRIPT_DIR/health_hal/build.sh"
+cp "$SCRIPT_DIR/health_hal/health_hal" "$OUT_DIR/initramfs_root/tools/health_hal"
+chmod +x "$OUT_DIR/initramfs_root/tools/health_hal"
 
 chmod +x "$SCRIPT_DIR/vibrator_hal/build.sh"
 "$SCRIPT_DIR/vibrator_hal/build.sh"
@@ -197,6 +205,8 @@ cp "$SCRIPT_DIR/android.hardware.sensors.xml" "$OUT_DIR/initramfs_root/tools/and
 cp "$SCRIPT_DIR/android.hardware.bluetooth.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.bluetooth.xml"
 cp "$SCRIPT_DIR/android.hardware.media.c2.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.media.c2.xml"
 cp "$SCRIPT_DIR/android.hardware.biometrics.fingerprint.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.biometrics.fingerprint.xml"
+cp "$SCRIPT_DIR/android.hardware.health.xml" "$OUT_DIR/initramfs_root/tools/android.hardware.health.xml"
+fi # end LEAN_BOOT != 1
 
 # Note: initramfs_root is embedded directly into the kernel Image via
 # CONFIG_INITRAMFS_SOURCE (compressed with XZ). Provide a minimal valid
