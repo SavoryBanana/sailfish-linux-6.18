@@ -765,7 +765,9 @@ static bool import_slot_buf_locked(client_slot_t *s, int dmabuf_fd,
     uint32_t pitch = (info && info->stride_bytes) ? info->stride_bytes : (((w + 63U) & ~63U) * 4U);
     uint32_t fourcc = (info && info->drm_fourcc) ? info->drm_fourcc : FOURCC_CODE('A', 'B', '2', '4');
 
-    /* Only import MDP5-safe RGB and NV12 YUV formats into DRM FBs */
+    /* Import MDP5-safe RGB and NV12 YUV formats into DRM FBs; layer_is_hw_eligible()
+     * restricts NV12 to strictly in-bounds, 1:1, even-aligned crops so scrolling/scaled
+     * video stays on CLIENT while steady 1:1 playback offloads to MDP5 ViG pipes. */
     bool is_nv12 = (fourcc == FOURCC_CODE('N', 'V', '1', '2'));
     if (fourcc != FOURCC_CODE('A', 'B', '2', '4') &&
         fourcc != FOURCC_CODE('X', 'B', '2', '4') &&
@@ -1735,6 +1737,15 @@ static bool layer_is_hw_eligible(const layer_state_t *L) {
     float ct_err = L->sc_top - (float)(int32_t)(L->sc_top + 0.5f);
     if (cl_err < -0.01f || cl_err > 0.01f || ct_err < -0.01f || ct_err > 0.01f)
         return false;
+
+    /* MDP5 ViG 4:2:0 NV12 planes require even source/dest coordinates & dimensions */
+    if (s->fourcc == FOURCC_CODE('N', 'V', '1', '2')) {
+        int32_t scl = (int32_t)(L->sc_left + 0.5f);
+        int32_t sct = (int32_t)(L->sc_top + 0.5f);
+        if ((scl & 1) || (sct & 1) || (dw & 1) || (dh & 1) ||
+            (L->df_left & 1) || (L->df_top & 1))
+            return false;
+    }
 
     return true;
 }
