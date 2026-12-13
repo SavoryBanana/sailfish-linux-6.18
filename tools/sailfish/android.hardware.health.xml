@@ -1,0 +1,7 @@
+<manifest version="9.0" type="framework">
+    <hal format="aidl">
+        <name>android.hardware.health</name>
+        <version>1</version>
+        <fqname>IHealth/default</fqname>
+    </hal>
+</manifest>
