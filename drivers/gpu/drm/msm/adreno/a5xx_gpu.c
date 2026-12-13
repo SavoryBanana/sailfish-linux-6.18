@@ -657,16 +657,30 @@ static int a5xx_ucode_load(struct msm_gpu *gpu)
 
 static int a5xx_zap_shader_resume(struct msm_gpu *gpu)
 {
+	u32 trust = gpu_read(gpu, REG_A5XX_RBBM_SECVID_TRUST_CNTL);
+
 	/*
 	 * On Sailfish (MSM8996), GPU_GDSC, GPU_GX_GDSC, and vdd_gfx are
-	 * permanently uncollapsed, so the GPU and TrustZone PAS 13 never
-	 * power-collapse and RBBM_SECVID_TRUST_CNTL remains 0 (non-secure).
-	 * Return 1 so a5xx_hw_init() skips re-sending CP_SET_SECURE_MODE(0)
-	 * while PAS 13 is halted after initial boot.
+	 * permanently uncollapsed, so during normal resume RBBM_SECVID_TRUST_CNTL
+	 * remains 0 (non-secure). Skip SCM resume and CP_SET_SECURE_MODE(0)
+	 * while PAS 13 is halted.
+	 *
+	 * However, after RBBM_SW_RESET_CMD (e.g. a5xx_recover()), the GPU
+	 * resets RBBM_SECVID_TRUST_CNTL back to 1 (secure mode). Reload PAS 13
+	 * cleanly via shutdown + auth_and_reset instead of set_remote_state()
+	 * (which triggers CNOC_ERROR) so a5xx_hw_init() can send
+	 * CP_SET_SECURE_MODE(0) and recover without UCHE OOB faults.
 	 */
-	pr_info("%s: skipping zap-shader SCM resume on always-on GDSC\n",
-		gpu->name);
-	return 1;
+	if (!trust) {
+		pr_info("%s: skipping zap-shader SCM resume (trust=0)\n",
+			gpu->name);
+		return 1;
+	}
+
+	pr_info("%s: reloading zap-shader PAS %u after reset (trust=0x%x)\n",
+		gpu->name, GPU_PAS_ID, trust);
+	qcom_scm_pas_shutdown(GPU_PAS_ID);
+	return adreno_zap_shader_load(gpu, GPU_PAS_ID);
 }
 
 static int a5xx_zap_shader_init(struct msm_gpu *gpu)

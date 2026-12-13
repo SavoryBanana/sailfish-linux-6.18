@@ -76,6 +76,10 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	if (signed_fwname) {
 		fwname = signed_fwname;
 		ret = request_firmware_direct(&fw, fwname, gpu->dev->dev);
+		if (ret == -ENOENT && !strncmp(fwname, "qcom/", 5)) {
+			fwname = signed_fwname + 5;
+			ret = request_firmware_direct(&fw, fwname, gpu->dev->dev);
+		}
 		if (ret)
 			fw = ERR_PTR(ret);
 	} else if (fwname) {
