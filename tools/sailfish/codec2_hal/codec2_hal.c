@@ -588,14 +588,24 @@ typedef struct {
 } queued_input_t;
 
 typedef struct {
+    int64_t frame_index;
+    int64_t timestamp_us;
+    int64_t custom_ordinal;
+} flushed_work_t;
+
+typedef struct {
     const codec_def_t *def;
     int32_t id;
     uint32_t width;
     uint32_t height;
     int32_t sps_crop_right;  /* H.264 SPS frame_cropping right/bottom (luma px), -1 = unknown */
     int32_t sps_crop_bottom;
+    uint32_t sps_w;          /* H.264 SPS visible width/height (accounts for Venus 32-row align) */
+    uint32_t sps_h;
     uint32_t vp9_w;          /* VP9 uncompressed keyframe visible dimensions, 0 = unknown */
     uint32_t vp9_h;
+    uint32_t hevc_w;         /* HEVC SPS conformance window visible dimensions, 0 = unknown */
+    uint32_t hevc_h;
     uint32_t coded_w;
     uint32_t coded_h;
     uint32_t stride;
@@ -613,6 +623,7 @@ typedef struct {
     bool cap_started;
     bool config_dirty;
     bool eos_pending;
+    bool eos_drained;
     int64_t eos_fidx;
     int64_t eos_ts;
     int64_t eos_cust;
@@ -651,6 +662,8 @@ typedef struct {
         bool valid;
     } ts_map[32];
     int ts_map_next;
+    flushed_work_t flushed[64];
+    int flushed_cnt;
 
     uint8_t *csd_buf;
     size_t csd_len;
@@ -929,14 +942,14 @@ static int32_t write_done_block_elem(AParcel *p, const void *arr, size_t idx) {
         };
         write_c2_params(p, (const uint8_t *)range_meta, (int32_t)sizeof(range_meta));
     } else {
-        /* C2Hal_RectInfo (C2GlobalParam<C2Info, C2Rect, 1> = 0xE0000001u: width, height, left, top) */
+        /* C2Hal_RectInfo (0xE0000001u): left, top, width, height */
         uint32_t rect_meta[6] = {
             24u,
             0xE0000001u,
+            0u,
+            0u,
             ctx->c->width,
             ctx->c->height,
-            0u,
-            0u,
         };
         write_c2_params(p, (const uint8_t *)rect_meta, (int32_t)sizeof(rect_meta)); /* meta */
     }
@@ -1013,6 +1026,33 @@ static int32_t write_done_worklet_elem(AParcel *p, const void *arr, size_t idx) 
     /* infoBuffers[0] */
     G.writeParcelableArray(p, g_empty_buf, 0, write_empty_parcelable_elem);
     p_end(p, os);
+    p_end(p, s);
+    return STATUS_OK;
+}
+
+static int32_t write_flushed_work_elem(AParcel *p, const void *arr, size_t idx) {
+    const flushed_work_t *fw = &((const flushed_work_t *)arr)[idx];
+    G.writeInt32(p, 1); /* non-null Work */
+    int32_t s = p_begin(p);
+    G.writeByteArray(p, g_empty_buf, 0); /* chainInfo */
+    /* input FrameData */
+    G.writeInt32(p, 1);
+    int32_t is = p_begin(p);
+    G.writeInt32(p, 0); /* flags */
+    G.writeInt32(p, 1);
+    int32_t ord = p_begin(p);
+    G.writeInt64(p, fw->timestamp_us);
+    G.writeInt64(p, fw->frame_index);
+    G.writeInt64(p, fw->custom_ordinal);
+    p_end(p, ord);
+    G.writeParcelableArray(p, g_empty_buf, 0, write_empty_parcelable_elem);
+    write_c2_params(p, NULL, 0);
+    G.writeParcelableArray(p, g_empty_buf, 0, write_empty_parcelable_elem);
+    p_end(p, is);
+    /* worklets[0] */
+    G.writeParcelableArray(p, g_empty_buf, 0, write_empty_parcelable_elem);
+    G.writeInt32(p, 0); /* workletsProcessed */
+    write_c2_status(p, C2_OK);
     p_end(p, s);
     return STATUS_OK;
 }
@@ -1248,7 +1288,6 @@ static AHardwareBuffer *alloc_dmabuf_ahb(c2_comp_t *c, int max_tries) {
         }
         G.AIBinder_decStrong(igba);
     }
-    if (ahb) clear_nv12_padding_black(c, ahb);
     return ahb;
 }
 
@@ -1324,6 +1363,9 @@ if (slot < 0) {
     }
     return false;
 }
+
+if (c->cap_ino[slot] != st.st_ino)
+    clear_nv12_padding_black(c, ahb);
 
 if (!qbuf_cap_dmabuf(c, slot, ahb, st.st_ino)) {
     static int q_warn;
@@ -1423,20 +1465,33 @@ static void v4l2_setup_capture(c2_comp_t *c) {
         c->width = c->coded_w;
         c->height = c->coded_h;
     }
-    /* MSM8996 Venus FW (HFI v3) often reports the macroblock-aligned size (e.g. 1088) as
-     * the compose rect. Apply the H.264 SPS frame_cropping so padding rows (zero = green)
-     * are never shown at the bottom/right of the video. */
-    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_bottom > 0 &&
-        (c->height & 15u) == 0 && (uint32_t)c->sps_crop_bottom < c->height)
-        c->height -= (uint32_t)c->sps_crop_bottom;
-    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_right > 0 &&
-        (c->width & 15u) == 0 && (uint32_t)c->sps_crop_right < c->width)
-        c->width -= (uint32_t)c->sps_crop_right;
+    /* MSM8996 Venus FW (HFI v3) pads height to 32 rows (e.g. 720 -> 736, 1080 -> 1088)
+     * and often reports the padded size as the compose rect. Apply the exact H.264 SPS
+     * visible dimensions so padding rows (zero = neon green) are never shown. */
+    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 &&
+        c->sps_w > 0 && c->sps_h > 0 &&
+        c->sps_w <= c->coded_w && c->sps_h <= c->coded_h) {
+        c->width = c->sps_w;
+        c->height = c->sps_h;
+    } else {
+        if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_bottom > 0 &&
+            (c->height & 15u) == 0 && (uint32_t)c->sps_crop_bottom < c->height)
+            c->height -= (uint32_t)c->sps_crop_bottom;
+        if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_H264 && c->sps_crop_right > 0 &&
+            (c->width & 15u) == 0 && (uint32_t)c->sps_crop_right < c->width)
+            c->width -= (uint32_t)c->sps_crop_right;
+    }
     if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_VP9 &&
         c->vp9_w > 0 && c->vp9_h > 0 &&
         c->vp9_w <= c->coded_w && c->vp9_h <= c->coded_h) {
         c->width = c->vp9_w;
         c->height = c->vp9_h;
+    }
+    if (c->def && c->def->v4l2_fourcc == V4L2_PIX_FMT_HEVC &&
+        c->hevc_w > 0 && c->hevc_h > 0 &&
+        c->hevc_w <= c->coded_w && c->hevc_h <= c->coded_h) {
+        c->width = c->hevc_w;
+        c->height = c->hevc_h;
     }
     c->width &= ~1u;
     c->height &= ~1u;
@@ -1824,6 +1879,100 @@ static bool parse_vp9_keyframe_dims(const uint8_t *buf, size_t len,
 /* Last parsed H.264 SPS frame_cropping (luma pixels), consumed by the calling decode thread */
 static __thread int32_t g_sps_crop_right = -1;
 static __thread int32_t g_sps_crop_bottom = -1;
+static __thread uint32_t g_sps_w = 0;
+static __thread uint32_t g_sps_h = 0;
+
+/* Parse HEVC (H.265) SPS NAL (type 33) to extract visible conformance-window dimensions. */
+static bool parse_hevc_sps_dims(const uint8_t *buf, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    size_t i = 0;
+    while (i + 4 < len) {
+        size_t sc_len = 0;
+        if (i + 3 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1)
+            sc_len = 4;
+        else if (i + 2 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+            sc_len = 3;
+        else { i++; continue; }
+
+        size_t nal_start = i + sc_len;
+        if (nal_start + 2 >= len) break;
+        size_t nal_end = len;
+        for (size_t j = nal_start + 2; j + 2 < len; j++) {
+            if ((j + 3 < len && buf[j] == 0 && buf[j + 1] == 0 && buf[j + 2] == 0 && buf[j + 3] == 1) ||
+                (buf[j] == 0 && buf[j + 1] == 0 && buf[j + 2] == 1)) {
+                nal_end = j;
+                break;
+            }
+        }
+        uint8_t nal_type = (buf[nal_start] >> 1) & 0x3fu;
+        if (nal_type == 33 && nal_end > nal_start + 16) {
+            size_t rbsp_cap = nal_end - (nal_start + 2);
+            uint8_t *rbsp = malloc(rbsp_cap + 1);
+            if (rbsp) {
+                size_t rbsp_len = 0;
+                int zeros = 0;
+                for (size_t k = nal_start + 2; k < nal_end; k++) {
+                    uint8_t b = buf[k];
+                    if (zeros == 2 && b == 0x03) { zeros = 0; continue; }
+                    rbsp[rbsp_len++] = b;
+                    zeros = (b == 0) ? (zeros + 1) : 0;
+                }
+                bit_reader_t br = { .data = rbsp, .len = rbsp_len, .bit_pos = 0 };
+                uint32_t tmp = 0, max_sub = 0, chroma_idc = 1, pic_w = 0, pic_h = 0, conf_flag = 0;
+                int ok = 1;
+                if (br_read_bits(&br, 4, &tmp) < 0 ||
+                    br_read_bits(&br, 3, &max_sub) < 0 ||
+                    br_read_bits(&br, 1, &tmp) < 0) ok = 0;
+                /* profile_tier_level(1, max_sub): 96 bits general PTL */
+                for (int b = 0; b < 3 && ok; b++)
+                    if (br_read_bits(&br, 32, &tmp) < 0) ok = 0;
+                uint8_t sub_prof[8] = {0}, sub_lvl[8] = {0};
+                if (max_sub > 7) ok = 0;
+                for (uint32_t s = 0; s < max_sub && ok; s++) {
+                    uint32_t p = 0, l = 0;
+                    if (br_read_bits(&br, 1, &p) < 0 || br_read_bits(&br, 1, &l) < 0) ok = 0;
+                    sub_prof[s] = (uint8_t)p;
+                    sub_lvl[s] = (uint8_t)l;
+                }
+                if (ok && max_sub > 0) {
+                    for (uint32_t s = max_sub; s < 8 && ok; s++)
+                        if (br_read_bits(&br, 2, &tmp) < 0) ok = 0;
+                }
+                for (uint32_t s = 0; s < max_sub && ok; s++) {
+                    if (sub_prof[s]) {
+                        if (br_read_bits(&br, 32, &tmp) < 0 ||
+                            br_read_bits(&br, 32, &tmp) < 0 ||
+                            br_read_bits(&br, 24, &tmp) < 0) ok = 0;
+                    }
+                    if (ok && sub_lvl[s] && br_read_bits(&br, 8, &tmp) < 0) ok = 0;
+                }
+                if (ok && br_read_ue(&br, &tmp) < 0) ok = 0;        /* sps_seq_parameter_set_id */
+                if (ok && br_read_ue(&br, &chroma_idc) < 0) ok = 0; /* chroma_format_idc */
+                if (ok && chroma_idc == 3 && br_read_bits(&br, 1, &tmp) < 0) ok = 0;
+                if (ok && (br_read_ue(&br, &pic_w) < 0 || br_read_ue(&br, &pic_h) < 0)) ok = 0;
+                if (ok && br_read_bits(&br, 1, &conf_flag) < 0) ok = 0;
+                uint32_t left = 0, right = 0, top = 0, bottom = 0;
+                if (ok && conf_flag) {
+                    if (br_read_ue(&br, &left) < 0 || br_read_ue(&br, &right) < 0 ||
+                        br_read_ue(&br, &top) < 0 || br_read_ue(&br, &bottom) < 0) ok = 0;
+                }
+                free(rbsp);
+                if (ok && pic_w >= 16 && pic_h >= 16) {
+                    uint32_t sub_w = (chroma_idc == 1 || chroma_idc == 2) ? 2u : 1u;
+                    uint32_t sub_h = (chroma_idc == 1) ? 2u : 1u;
+                    uint32_t cw = (left + right) * sub_w;
+                    uint32_t ch = (top + bottom) * sub_h;
+                    if (cw < pic_w && ch < pic_h) {
+                        *out_w = pic_w - cw;
+                        *out_h = pic_h - ch;
+                        return true;
+                    }
+                }
+            }
+        }
+        i = nal_end;
+    }
+    return false;
+}
 
 static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
     size_t i = 0;
@@ -1928,16 +2077,17 @@ static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
                             if (br_read_se(&br, &tmp_s) < 0) ok = 0;
                         }
                     }
+                    uint32_t pic_w_mbs = 0, pic_h_map = 0;
                     if (ok && (br_read_ue(&br, &tmp_u) < 0 ||
                                br_read_bits(&br, 1, &tmp_u) < 0 ||
-                               br_read_ue(&br, &tmp_u) < 0 ||
-                               br_read_ue(&br, &tmp_u) < 0 ||
+                               br_read_ue(&br, &pic_w_mbs) < 0 ||
+                               br_read_ue(&br, &pic_h_map) < 0 ||
                                br_read_bits(&br, 1, &frame_mbs_only) < 0)) ok = 0;
                     if (ok && !frame_mbs_only && br_read_bits(&br, 1, &tmp_u) < 0) ok = 0;
                     if (ok && (br_read_bits(&br, 1, &tmp_u) < 0 ||
                                br_read_bits(&br, 1, &cropping) < 0)) ok = 0;
+                    uint32_t crop_v[4] = { 0, 0, 0, 0 }; /* left, right, top, bottom */
                     if (ok && cropping) {
-                        uint32_t crop_v[4] = { 0, 0, 0, 0 }; /* left, right, top, bottom */
                         for (int c_idx = 0; c_idx < 4 && ok; c_idx++) {
                             if (br_read_ue(&br, &crop_v[c_idx]) < 0) ok = 0;
                         }
@@ -1949,6 +2099,16 @@ static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
                     } else if (ok) {
                         g_sps_crop_right = 0;
                         g_sps_crop_bottom = 0;
+                    }
+                    if (ok) {
+                        uint32_t fw = (pic_w_mbs + 1u) * 16u;
+                        uint32_t fh = (pic_h_map + 1u) * 16u * (2u - frame_mbs_only);
+                        uint32_t cw = (crop_v[0] + crop_v[1]) * 2u;
+                        uint32_t ch = (crop_v[2] + crop_v[3]) * 2u * (2u - frame_mbs_only);
+                        if (cw < fw && ch < fh) {
+                            g_sps_w = fw - cw;
+                            g_sps_h = fh - ch;
+                        }
                     }
                     size_t vui_bit_pos = br.bit_pos;
                     if (ok && br_read_bits(&br, 1, &vui_present) == 0 && vui_present == 1) {
@@ -2036,6 +2196,24 @@ static size_t sanitize_h264_sps_vui(uint8_t *buf, size_t len) {
     return final_len;
 }
 
+static void retire_pending_ts_map(c2_comp_t *c) {
+    int64_t fidx[32], ts[32], cust[32];
+    int n = 0;
+    pthread_mutex_lock(&c->lock);
+    for (int k = 0; k < 32; k++) {
+        if (c->ts_map[k].valid) {
+            fidx[n] = c->ts_map[k].frame_index;
+            ts[n] = c->ts_map[k].ts_us;
+            cust[n] = c->ts_map[k].custom_ordinal;
+            c->ts_map[k].valid = false;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&c->lock);
+    for (int i = 0; i < n; i++)
+        send_work_done(c, fidx[i], ts[i], cust[i], 1u /* FLAG_DROP_FRAME */, NULL);
+}
+
 static int v4l2_open_dec_vfd(c2_comp_t *c);
 static void v4l2_close_dec_vfd(c2_comp_t *c);
 
@@ -2054,7 +2232,22 @@ static void *v4l2_worker(void *arg) {
             break;
         }
         if (c->flush_req) {
+            c->flushed_cnt = 0;
+            for (int i = 0; i < 32; i++) {
+                if (c->ts_map[i].valid && c->flushed_cnt < 64) {
+                    c->flushed[c->flushed_cnt].frame_index = c->ts_map[i].frame_index;
+                    c->flushed[c->flushed_cnt].timestamp_us = c->ts_map[i].ts_us;
+                    c->flushed[c->flushed_cnt].custom_ordinal = c->ts_map[i].custom_ordinal;
+                    c->flushed_cnt++;
+                }
+            }
             while (c->q_count > 0) {
+                if (c->flushed_cnt < 64) {
+                    c->flushed[c->flushed_cnt].frame_index = c->q[c->q_head].frame_index;
+                    c->flushed[c->flushed_cnt].timestamp_us = c->q[c->q_head].timestamp_us;
+                    c->flushed[c->flushed_cnt].custom_ordinal = c->q[c->q_head].custom_ordinal;
+                    c->flushed_cnt++;
+                }
                 free(c->q[c->q_head].data);
                 c->q_head = (c->q_head + 1) % 32;
                 c->q_count--;
@@ -2062,7 +2255,10 @@ static void *v4l2_worker(void *arg) {
             memset(c->ts_map, 0, sizeof(c->ts_map));
             c->vp9_w = 0;
             c->vp9_h = 0;
+            c->hevc_w = 0;
+            c->hevc_h = 0;
             c->eos_pending = false;
+            c->eos_drained = false;
             pthread_mutex_unlock(&c->lock);
 
             /* Full V4L2 session reset on flush: cleanly returns all old SurfaceView
@@ -2094,6 +2290,22 @@ static void *v4l2_worker(void *arg) {
             pthread_mutex_unlock(&c->lock);
             continue;
         }
+        /* If a previous stream drained to EOS and the client queues new frames without
+         * flushing (e.g. YouTube 720p60 -> 1080p60 adaptive switch), reopen the V4L2
+         * decoder session so Venus exits the drained/stopped state cleanly. */
+        if (c->eos_drained && c->q_count > 0) {
+            c->eos_drained = false;
+            pthread_mutex_unlock(&c->lock);
+            v4l2_close_dec_vfd(c);
+            if (v4l2_open_dec_vfd(c) == C2_OK)
+                klog("<6>sailfish_codec2_hal: reopened V4L2 decoder session after EOS\n");
+            dbg_q_in = 0;
+            dbg_dq_out = 0;
+            dbg_rec = 0;
+            clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
+            stall_logged = false;
+            pthread_mutex_lock(&c->lock);
+        }
         /* Feed any queued input buffers into free V4L2 OUTPUT slots */
         while (c->q_count > 0) {
             int slot = -1;
@@ -2112,13 +2324,25 @@ static void *v4l2_worker(void *arg) {
                 if (g_sps_crop_bottom >= 0) {
                     c->sps_crop_right = g_sps_crop_right;
                     c->sps_crop_bottom = g_sps_crop_bottom;
+                    if (g_sps_w > 0 && g_sps_h > 0) {
+                        c->sps_w = g_sps_w;
+                        c->sps_h = g_sps_h;
+                    }
                     g_sps_crop_right = g_sps_crop_bottom = -1;
+                    g_sps_w = g_sps_h = 0;
                 }
                 if (c->def->v4l2_fourcc == V4L2_PIX_FMT_VP9) {
                     uint32_t vw = 0, vh = 0;
                     if (parse_vp9_keyframe_dims(qi.data, qi.len, &vw, &vh)) {
                         c->vp9_w = vw;
                         c->vp9_h = vh;
+                    }
+                }
+                if (c->def->v4l2_fourcc == V4L2_PIX_FMT_HEVC) {
+                    uint32_t hw = 0, hh = 0;
+                    if (parse_hevc_sps_dims(qi.data, qi.len, &hw, &hh)) {
+                        c->hevc_w = hw;
+                        c->hevc_h = hh;
                     }
                 }
 
@@ -2366,22 +2590,18 @@ static void *v4l2_worker(void *arg) {
                         ahb = NULL;
                     }
                     if (c->eos_pending) {
+                        retire_pending_ts_map(c);
                         send_work_done(c, c->eos_fidx, c->eos_ts, c->eos_cust, 2u, NULL);
                         c->eos_pending = false;
+                        c->eos_drained = true;
                         klog("<6>sailfish_codec2_hal: EOS delivered (last buf)\n");
                     }
                     continue;
                 }
                 send_work_done(c, fidx, ts, cust, wflags, ahb);
                 if (ahb) G.ahb_release(ahb);
-                if (!(buf.flags & V4L2_BUF_FLAG_LAST)) {
-                    if (c->cap_dmabuf) {
-                        AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c, 1);
-                        if (next_ahb && !queue_dmabuf_by_inode(c, next_ahb))
-                            igba_release_unused(c, next_ahb);
-                    } else {
-                        xioctl(c->vfd, VIDIOC_QBUF, &buf);
-                    }
+                if (!(buf.flags & V4L2_BUF_FLAG_LAST) && !c->cap_dmabuf) {
+                    xioctl(c->vfd, VIDIOC_QBUF, &buf);
                 }
             }
             pthread_mutex_unlock(&c->cap_lock);
@@ -2393,8 +2613,10 @@ after_cap_dq:;
             int64_t ms = (int64_t)(now.tv_sec - last_cap_ts.tv_sec) * 1000 +
                          (now.tv_nsec - last_cap_ts.tv_nsec) / 1000000;
             if (ms > 300) {
+                retire_pending_ts_map(c);
                 send_work_done(c, c->eos_fidx, c->eos_ts, c->eos_cust, 2u, NULL);
                 c->eos_pending = false;
+                c->eos_drained = true;
                 klog("<6>sailfish_codec2_hal: EOS delivered (drain timeout)\n");
             }
         }
@@ -3062,7 +3284,7 @@ static int32_t v4l2_start_enc(c2_comp_t *c) {
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
-    req.count = 8;
+    req.count = 16;
     req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(c->vfd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
@@ -3711,7 +3933,12 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
         G.writeInt32(out, 1);
         {
             int32_t wb = p_begin(out);
-            G.writeParcelableArray(out, g_empty_buf, 0, write_empty_parcelable_elem);
+            if (c->flushed_cnt > 0) {
+                G.writeParcelableArray(out, c->flushed, (size_t)c->flushed_cnt, write_flushed_work_elem);
+                c->flushed_cnt = 0;
+            } else {
+                G.writeParcelableArray(out, g_empty_buf, 0, write_empty_parcelable_elem);
+            }
             G.writeParcelableArray(out, g_empty_buf, 0, write_empty_parcelable_elem);
             p_end(out, wb);
         }

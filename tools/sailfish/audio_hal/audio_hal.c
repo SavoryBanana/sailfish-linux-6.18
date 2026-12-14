@@ -1171,6 +1171,7 @@ typedef struct stream_out {
     int pcm_fd;
     int32_t state;
     int64_t frames_written;
+    int64_t last_played;
     float hw_vol[2];
     AIBinder *common_binder;
 } stream_out_t;
@@ -1319,7 +1320,7 @@ static void *stream_worker(void *arg) {
             } else if (st->pcm_fd < 0) {
                 st->pcm_fd = alsa_pcm_open_speaker();
             }
-            st->state = STATE_ACTIVE;
+            st->state = (st->state == STATE_STANDBY) ? STATE_IDLE : STATE_ACTIVE;
             break;
         case CMD_BURST: {
             int32_t req = cmd.val;
@@ -1387,8 +1388,12 @@ static void *stream_worker(void *arg) {
             st->state = STATE_STANDBY;
             break;
         case CMD_PAUSE:
-            if (st->is_bt_a2dp)
+            if (st->is_bt_a2dp) {
                 bt_suspend_stream();
+            } else if (st->pcm_fd >= 0) {
+                ioctl(st->pcm_fd, SNDRV_PCM_IOCTL_DROP);
+                ioctl(st->pcm_fd, SNDRV_PCM_IOCTL_PREPARE);
+            }
             st->state = STATE_PAUSED;
             break;
         case CMD_FLUSH:
@@ -1404,9 +1409,20 @@ static void *stream_worker(void *arg) {
         }
 
         int64_t t = now_ns();
-        rep.observable.frames = st->frames_written;
+        int64_t played = st->frames_written;
+        if (!st->is_bt_a2dp && st->pcm_fd >= 0) {
+            snd_pcm_sframes_t delay = 0;
+            if (ioctl(st->pcm_fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0 && delay >= 0) {
+                played = st->frames_written - (int64_t)delay;
+                if (played < 0) played = 0;
+            }
+        }
+        if (played < st->last_played)
+            played = st->last_played;
+        st->last_played = played;
+        rep.observable.frames = played;
         rep.observable.time_ns = t;
-        rep.hardware.frames = st->frames_written;
+        rep.hardware.frames = played;
         rep.hardware.time_ns = t;
         rep.state = st->state;
         fmq_write_bytes(&st->reply_mq, &rep, sizeof(rep));
@@ -1454,7 +1470,7 @@ static void *stream_in_worker(void *arg) {
         case CMD_START:
             if (st->pcm_fd < 0)
                 st->pcm_fd = alsa_pcm_open_mic();
-            st->state = STATE_ACTIVE;
+            st->state = (st->state == STATE_STANDBY) ? STATE_IDLE : STATE_ACTIVE;
             break;
         case CMD_BURST: {
             int32_t req = cmd.val;
@@ -2159,7 +2175,7 @@ static binder_status_t on_transact_module(AIBinder *b, transaction_code_t code,
         g_bn.writeInt32(out, 1);
         write_mq_descriptor(out, &st->reply_mq);
         g_bn.writeInt32(out, 4);    /* frameSizeBytes = 2ch * 2B */
-        g_bn.writeInt64(out, 3840); /* bufferSizeFrames = 4 * 960 */
+        g_bn.writeInt64(out, 1920); /* bufferSizeFrames = 2 * 960 (40ms) */
         /* StreamDescriptor::AudioBuffer (union tag=0 fmq) */
         g_bn.writeInt32(out, 1);
         g_bn.writeInt32(out, 0); /* tag=fmq */
