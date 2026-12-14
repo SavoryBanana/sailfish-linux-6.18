@@ -314,6 +314,9 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
+            <Limit name="blocks-per-second" range="1-979200" />
+            <Limit name="performance-point-1920x1080" value="60" />
+            <Limit name="performance-point-1280x720" value="60" />
             <Limit name="bitrate" range="1-100000000" />
             <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
@@ -324,6 +327,9 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
+            <Limit name="blocks-per-second" range="1-979200" />
+            <Limit name="performance-point-1920x1080" value="60" />
+            <Limit name="performance-point-1280x720" value="60" />
             <Limit name="bitrate" range="1-100000000" />
             <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
@@ -334,6 +340,9 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="performance-point-1920x1080" value="60" />
+            <Limit name="performance-point-1280x720" value="60" />
             <Limit name="bitrate" range="1-60000000" />
             <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
@@ -344,6 +353,9 @@ cat > "$VROOT/etc/media_codecs.xml" << 'EOF'
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="frame-rate" range="1-60" />
+            <Limit name="blocks-per-second" range="1-489600" />
+            <Limit name="performance-point-1920x1080" value="60" />
+            <Limit name="performance-point-1280x720" value="60" />
             <Limit name="bitrate" range="1-40000000" />
             <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
