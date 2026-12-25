@@ -1118,12 +1118,25 @@ static int drm_commit_present_locked(int slot, int acquire_fence, bool *out_used
 
     int ret = ioctl(g_disp.card_fd, DRM_IOCTL_MODE_ATOMIC, &ma);
     if (ret < 0 && errno == EBUSY) {
+        static int ebusy_logs = 0;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         if (g_disp.prev_out_fence >= 0) {
             struct pollfd pfd = { .fd = g_disp.prev_out_fence, .events = POLLIN };
-            (void)poll(&pfd, 1, 35);
+            int prc = poll(&pfd, 1, 35);
             close(g_disp.prev_out_fence);
             g_disp.prev_out_fence = -1;
             ret = ioctl(g_disp.card_fd, DRM_IOCTL_MODE_ATOMIC, &ma);
+            if (ebusy_logs < 8) {
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "<4>sailfish_composer_hal: atomic EBUSY wait=%ldms prc=%d retry=%d\n",
+                         ms, prc, ret);
+                kmsg_log(msg);
+                ebusy_logs++;
+            }
         }
         if (ret < 0 && errno == EBUSY) {
             ma.flags = 0;
