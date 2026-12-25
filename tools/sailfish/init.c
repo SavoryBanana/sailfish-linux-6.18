@@ -2372,6 +2372,8 @@ static bool prepare_android_rootfs(bool for_shell) {
         "    start sailfish_bluetooth_aidl\n"
         "\n"
         "on boot\n"
+        "    write /sys/bus/platform/devices/624000.ufshc/rpm_lvl 1\n"
+        "    write /proc/sys/kernel/printk \"4 4 1 7\"\n"
         "    start sailfish_allocator_aidl\n"
         "    start sailfish_composer3_aidl\n"
         "    start sailfish_power_aidl\n"
