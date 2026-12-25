@@ -515,29 +515,23 @@
 };
 
 &cluster1_opp {
+	/delete-node/ opp-1977600000;
+	/delete-node/ opp-2054400000;
+	/delete-node/ opp-2150400000;
 	/delete-node/ opp-2246400000;
 	/delete-node/ opp-2342400000;
 };
 
 /*
- * Scale Adreno 530 up to its factory 624 MHz clock using Sailfish's stock
- * open-loop vdd_gfx voltage ceiling table via pm_opp_set_regulators().
+ * Keep Adreno 530 capped at 401.8 MHz (0.850 V) for thermals/efficiency,
+ * retaining open-loop vdd_gfx voltage scaling via pm_opp_set_regulators().
  */
 &gpu_opp_table {
 	/delete-node/ opp-652800000;
+	/delete-node/ opp-624000000;
+	/delete-node/ opp-560000000;
+	/delete-node/ opp-510000000;
 
-	opp-624000000 {
-		opp-microvolt = <1025000 1015000 1065000>;
-		opp-peak-kBps = <14432000>;
-	};
-	opp-560000000 {
-		opp-microvolt = <975000 960000 1065000>;
-		opp-peak-kBps = <14432000>;
-	};
-	opp-510000000 {
-		opp-microvolt = <925000 905000 1065000>;
-		opp-peak-kBps = <14432000>;
-	};
 	opp-401800000 {
 		opp-microvolt = <850000 825000 1065000>;
 		opp-peak-kBps = <14432000>;

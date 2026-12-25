@@ -303,7 +303,7 @@ static void apply_profile_locked(int profile) {
     case PROFILE_LAUNCH:
         p0_min = "1324800\n";
         p2_min = "1747200\n";
-        gpu_min = "560000000\n";
+        gpu_min = "401800000\n";
         uclamp_min = "90\n";
         fg_uclamp_min = "70\n";
         break;
