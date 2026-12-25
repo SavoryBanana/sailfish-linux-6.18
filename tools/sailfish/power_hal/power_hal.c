@@ -265,8 +265,9 @@ static void discover_sysfs_nodes(void) {
         closedir(d);
     }
 
-    /* Tune mainline schedutil rate_limit_us to 0.5ms for WALT-like frequency ramp */
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "500\n");
+    /* Use a 4ms schedutil rate limit instead of 0.5ms to cut glink-rpm
+     * voltage/clock scaling chatter and heat spikes while staying responsive. */
+    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
 
     /* Enable mainline uclamp latency-sensitive wakeup placement for UI & SystemUI tasks */
     write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1\n");
@@ -307,18 +308,18 @@ static void apply_profile_locked(int profile) {
         fg_uclamp_min = "70\n";
         break;
     case PROFILE_EXPENSIVE:
-        p0_min = "1036800\n";
-        p2_min = "1555200\n";
-        gpu_min = "560000000\n";
-        uclamp_min = "75\n";
-        fg_uclamp_min = "60\n";
+        p0_min = "768000\n";
+        p2_min = "1113600\n";
+        gpu_min = "315000000\n";
+        uclamp_min = "45\n";
+        fg_uclamp_min = "35\n";
         break;
     case PROFILE_INTERACTION:
-        p0_min = "1036800\n";
-        p2_min = "1401600\n";
-        gpu_min = "510000000\n";
-        uclamp_min = "75\n";
-        fg_uclamp_min = "60\n";
+        p0_min = "844800\n";
+        p2_min = "1190400\n";
+        gpu_min = "315000000\n";
+        uclamp_min = "55\n";
+        fg_uclamp_min = "40\n";
         break;
     case PROFILE_IDLE:
         uclamp_min = "0\n";
