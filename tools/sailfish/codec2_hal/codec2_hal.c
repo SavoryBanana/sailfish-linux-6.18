@@ -1507,8 +1507,8 @@ static void v4l2_setup_capture(c2_comp_t *c) {
     struct v4l2_control ctrl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, .value = 0 };
     xioctl(c->vfd, VIDIOC_G_CTRL, &ctrl);
     uint32_t min_buf = (ctrl.value > 0) ? (uint32_t)ctrl.value : 6;
-    uint32_t nbuf = min_buf + 2;
-    if (nbuf > 14) nbuf = 14;
+    uint32_t nbuf = min_buf + 6;
+    if (nbuf > 18) nbuf = 18;
     if (nbuf < min_buf) nbuf = min_buf;
     if (nbuf > MAX_V4L2_BUFS) nbuf = MAX_V4L2_BUFS;
 
@@ -2221,6 +2221,9 @@ static void *v4l2_worker(void *arg) {
     c2_comp_t *c = (c2_comp_t *)arg;
     int64_t out_frame_idx = 0;
     uint32_t dbg_q_in = 0, dbg_dq_out = 0, dbg_rec = 0;
+    uint32_t dbg_alloc_fail = 0, dbg_qbuf_fail = 0;
+    int alloc_backoff_ms = 0;
+    struct timespec next_alloc_ts = { 0, 0 };
     struct timespec last_cap_ts = { 0, 0 };
     bool stall_logged = false;
     clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
@@ -2397,7 +2400,17 @@ static void *v4l2_worker(void *arg) {
                     if (qi.flags & 0x80000000u) { /* C2FrameData::FLAG_CODEC_CONFIG */
                         send_work_done(c, qi.frame_index, qi.timestamp_us, qi.custom_ordinal, qi.flags, NULL);
                     } else {
-                        int m = c->ts_map_next;
+                        int m = -1;
+                        for (int off = 0; off < 32; off++) {
+                            int cand = (c->ts_map_next + off) % 32;
+                            if (!c->ts_map[cand].valid) { m = cand; break; }
+                        }
+                        if (m < 0) {
+                            m = c->ts_map_next;
+                            static int ts_ovf_warn;
+                            if (ts_ovf_warn++ < 5)
+                                klog("<4>sailfish_codec2_hal: ts_map full, overwriting oldest slot\n");
+                        }
                         c->ts_map[m].ts_us = qi.timestamp_us;
                         c->ts_map[m].frame_index = qi.frame_index;
                         c->ts_map[m].custom_ordinal = qi.custom_ordinal;
@@ -2431,15 +2444,36 @@ static void *v4l2_worker(void *arg) {
         }
         pthread_mutex_unlock(&c->lock);
 
-        /* Replenish DMABUF capture queue up to cap_target (pinning each inode to its slot) */
+        /* Replenish DMABUF capture queue up to cap_target (pinning each inode to its slot).
+         * Back off briefly when IGBA rejects allocation (ex=-8 / BufferQueue full) instead of
+         * hammering the client process with ~125 synchronous Binder IPC calls per second. */
         pthread_mutex_lock(&c->cap_lock);
-        if (c->cap_started && c->cap_dmabuf) {
-            while (c->cap_queued < c->cap_target) {
-                AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c, 1);
-                if (!next_ahb) break;
-                if (!queue_dmabuf_by_inode(c, next_ahb)) {
-                    igba_release_unused(c, next_ahb);
-                    break;
+        if (c->cap_started && c->cap_dmabuf && c->cap_queued < c->cap_target) {
+            struct timespec now_alloc;
+            clock_gettime(CLOCK_MONOTONIC, &now_alloc);
+            int64_t wait_ms = (int64_t)(next_alloc_ts.tv_sec - now_alloc.tv_sec) * 1000 +
+                              (next_alloc_ts.tv_nsec - now_alloc.tv_nsec) / 1000000;
+            if (alloc_backoff_ms == 0 || wait_ms <= 0) {
+                while (c->cap_queued < c->cap_target) {
+                    AHardwareBuffer *next_ahb = alloc_dmabuf_ahb(c, 1);
+                    if (!next_ahb) {
+                        dbg_alloc_fail++;
+                        alloc_backoff_ms = (alloc_backoff_ms < 16) ? 16 :
+                                           (alloc_backoff_ms < 32) ? 32 : 50;
+                        next_alloc_ts.tv_sec = now_alloc.tv_sec;
+                        next_alloc_ts.tv_nsec = now_alloc.tv_nsec + (long)alloc_backoff_ms * 1000000L;
+                        if (next_alloc_ts.tv_nsec >= 1000000000L) {
+                            next_alloc_ts.tv_sec += next_alloc_ts.tv_nsec / 1000000000L;
+                            next_alloc_ts.tv_nsec %= 1000000000L;
+                        }
+                        break;
+                    }
+                    alloc_backoff_ms = 0;
+                    if (!queue_dmabuf_by_inode(c, next_ahb)) {
+                        dbg_qbuf_fail++;
+                        igba_release_unused(c, next_ahb);
+                        break;
+                    }
                 }
             }
         }
@@ -2456,7 +2490,8 @@ static void *v4l2_worker(void *arg) {
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
         int nfds = (c->wake_fd >= 0) ? 2 : 1;
-        int pr = poll(pfds, (nfds_t)nfds, 8);
+        int poll_ms = (c->eos_pending) ? 8 : (alloc_backoff_ms > 0 ? alloc_backoff_ms : 25);
+        int pr = poll(pfds, (nfds_t)nfds, poll_ms);
         if (pr < 0) continue;
 
         if (nfds == 2 && (pfds[1].revents & POLLIN)) {
@@ -2521,14 +2556,20 @@ static void *v4l2_worker(void *arg) {
                 int64_t drop_cust[8];
                 int ndrop = 0;
                 pthread_mutex_lock(&c->lock);
+                int best_k = -1;
+                int64_t best_fidx = INT64_MAX;
                 for (int k = 0; k < 32; k++) {
-                    if (c->ts_map[k].valid && c->ts_map[k].ts_us == ts) {
-                        fidx = c->ts_map[k].frame_index;
-                        cust = c->ts_map[k].custom_ordinal;
-                        c->ts_map[k].valid = false;
-                        matched = true;
-                        break;
+                    if (c->ts_map[k].valid && c->ts_map[k].ts_us == ts &&
+                        c->ts_map[k].frame_index < best_fidx) {
+                        best_fidx = c->ts_map[k].frame_index;
+                        best_k = k;
                     }
+                }
+                if (best_k >= 0) {
+                    fidx = c->ts_map[best_k].frame_index;
+                    cust = c->ts_map[best_k].custom_ordinal;
+                    c->ts_map[best_k].valid = false;
+                    matched = true;
                 }
                 if (matched) {
                     /* Only retire genuinely stale entries (>16 frames behind) so reordered B-frames are never dropped */
@@ -2569,6 +2610,7 @@ static void *v4l2_worker(void *arg) {
                     continue;
                 }
                 dbg_dq_out++;
+                alloc_backoff_ms = 0;
                 clock_gettime(CLOCK_MONOTONIC, &last_cap_ts);
                 stall_logged = false;
                 if (!c->cap_dmabuf && pl.bytesused > 0 && c->cap_map[buf.index]) {
@@ -2635,9 +2677,9 @@ after_cap_dq:;
                 if (q_cnt > 0 || out_used > 0 || ts_valid > 0) {
                     char smsg[192];
                     snprintf(smsg, sizeof(smsg),
-                             "<4>sailfish_codec2_hal: STALL >1.5s q=%d out_used=%d cap_q=%d/%d dmabuf=%d ts_valid=%d in=%u out=%u rec=%u\n",
+                             "<4>sailfish_codec2_hal: STALL >1.5s q=%d out_used=%d cap_q=%d/%d dmabuf=%d ts_valid=%d in=%u out=%u rec=%u afail=%u qfail=%u\n",
                              q_cnt, out_used, c->cap_queued, c->cap_target, c->cap_dmabuf ? 1 : 0,
-                             ts_valid, dbg_q_in, dbg_dq_out, dbg_rec);
+                             ts_valid, dbg_q_in, dbg_dq_out, dbg_rec, dbg_alloc_fail, dbg_qbuf_fail);
                     klog(smsg);
                     stall_logged = true;
                 }
