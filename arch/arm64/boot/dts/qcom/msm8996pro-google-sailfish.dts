@@ -523,15 +523,19 @@
 };
 
 /*
- * Keep Adreno 530 capped at 401.8 MHz (0.850 V) for thermals/efficiency,
- * retaining open-loop vdd_gfx voltage scaling via pm_opp_set_regulators().
+ * Keep Adreno 530 capped at 510 MHz (0.925 V) for responsive 60fps UI with
+ * lower thermals than 560/624 MHz, retaining open-loop vdd_gfx voltage scaling
+ * via pm_opp_set_regulators().
  */
 &gpu_opp_table {
 	/delete-node/ opp-652800000;
 	/delete-node/ opp-624000000;
 	/delete-node/ opp-560000000;
-	/delete-node/ opp-510000000;
 
+	opp-510000000 {
+		opp-microvolt = <925000 905000 1065000>;
+		opp-peak-kBps = <14432000>;
+	};
 	opp-401800000 {
 		opp-microvolt = <850000 825000 1065000>;
 		opp-peak-kBps = <14432000>;
