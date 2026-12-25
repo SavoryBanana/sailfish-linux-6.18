@@ -249,7 +249,7 @@ python3 "$SCRIPT_DIR/mkbootimg.py" \
   --ramdisk_offset 0x02800000 \
   --tags_offset 0x02600000 \
   --pagesize 4096 \
-  --cmdline "console=ramoops0 androidboot.hardware=sailfish androidboot.debuggable=1 androidboot.selinux=permissive androidboot.veritymode=disabled root=/dev/ram0 rw rdinit=/init init=/init clk_ignore_unused pd_ignore_unused firmware_class.path=/tools/firmware iommu.passthrough=1 pcie_aspm=off audit=0" \
+  --cmdline "console=ramoops0 androidboot.hardware=sailfish androidboot.debuggable=1 androidboot.selinux=permissive androidboot.veritymode=disabled root=/dev/ram0 rw rdinit=/init init=/init clk_ignore_unused pd_ignore_unused firmware_class.path=/tools/firmware iommu.passthrough=1 pcie_aspm=off audit=0 kpti=off" \
   -o "$OUT_DIR/boot.img"
 
 echo "=== Build Complete: out/boot.img ($(ls -lh "$OUT_DIR/boot.img" | awk '{print $5}')) ==="
