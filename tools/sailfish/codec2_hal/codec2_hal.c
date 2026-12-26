@@ -750,13 +750,13 @@ static int32_t build_query_params(c2_comp_t *c, const int32_t *indices, int32_t 
             append_c2_u32(&p, end, idx, 0);
             break;
         case C2_PARAM_OUT_ACTUAL_DELAY:
-            append_c2_u32(&p, end, idx, is_enc ? 4u : 16u);
+            append_c2_u32(&p, end, idx, is_enc ? 4u : 0u);
             break;
         case C2_PARAM_IN_SUGGESTED_COUNT:
-            append_c2_u32(&p, end, idx, is_enc ? 8u : 16u);
+            append_c2_u32(&p, end, idx, is_enc ? 8u : 24u);
             break;
         case C2_PARAM_OUT_SUGGESTED_COUNT:
-            append_c2_u32(&p, end, idx, is_enc ? 8u : 20u);
+            append_c2_u32(&p, end, idx, is_enc ? 8u : 0u);
             break;
         case C2_PARAM_IN_MAX_BUF_SIZE:
         case C2_PARAM_OUT_MAX_BUF_SIZE:
@@ -1506,9 +1506,9 @@ static void v4l2_setup_capture(c2_comp_t *c) {
 
     struct v4l2_control ctrl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, .value = 0 };
     xioctl(c->vfd, VIDIOC_G_CTRL, &ctrl);
-    uint32_t min_buf = (ctrl.value > 0) ? (uint32_t)ctrl.value : 6;
-    uint32_t nbuf = min_buf + 6;
-    if (nbuf > 18) nbuf = 18;
+    uint32_t min_buf = (ctrl.value > 0) ? (uint32_t)ctrl.value : 8;
+    uint32_t nbuf = min_buf + 14;
+    if (nbuf > 26) nbuf = 26;
     if (nbuf < min_buf) nbuf = min_buf;
     if (nbuf > MAX_V4L2_BUFS) nbuf = MAX_V4L2_BUFS;
 
@@ -1520,10 +1520,11 @@ static void v4l2_setup_capture(c2_comp_t *c) {
     memset(c->cap_ino, 0, sizeof(c->cap_ino));
     memset(c->cap_dq_seq, 0, sizeof(c->cap_dq_seq));
 
-    /* Zero-copy V4L2_MEMORY_DMABUF (with Venus v3 split-mode internal UBWC DPB so
-     * DMABUF CAPTURE buffers are write-only); allow MMAP override via no_dmabuf. */
+    /* Default to MMAP capture so GraphicsTracker can use a tight maxDequeueCount=7
+     * (preventing multi-frame BufferQueue batching/stutter on B-frame H.264 streams).
+     * Zero-copy DMABUF can still be opted in via /data/local/tmp/use_dmabuf. */
     if (c->igba && G.ahb_getNativeHandle && G.ahb_release &&
-        access("/data/local/tmp/no_dmabuf", F_OK) != 0) {
+        access("/data/local/tmp/use_dmabuf", F_OK) == 0) {
         AHardwareBuffer *probe = alloc_dmabuf_ahb(c, 8);
         if (probe && verify_dmabuf_nv12_layout(c, probe)) {
             struct v4l2_requestbuffers req;
@@ -1546,7 +1547,7 @@ static void v4l2_setup_capture(c2_comp_t *c) {
                 }
                 enum v4l2_buf_type t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
                 if (queued_init >= (int)min_buf && xioctl(c->vfd, VIDIOC_STREAMON, &t) == 0) {
-                    c->cap_target = queued_init;
+                    c->cap_target = (int)nbuf;
                     c->cap_dmabuf = true;
                     c->cap_started = true;
                     c->config_dirty = true;
@@ -1663,7 +1664,6 @@ static AHardwareBuffer *nv12_to_ahb(c2_comp_t *c, const uint8_t *nv12, uint32_t 
         return NULL;
 
     uint64_t usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
 
     AHardwareBuffer *ahb = NULL;
@@ -1673,15 +1673,14 @@ static AHardwareBuffer *nv12_to_ahb(c2_comp_t *c, const uint8_t *nv12, uint32_t 
     pthread_mutex_unlock(&c->lock);
 
     if (igba) {
-        for (int tries = 0; tries < 3; tries++) {
+        for (int tries = 0; tries < 40; tries++) {
             ahb = igba_allocate(igba, c->width, c->height,
                                 AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420, usage);
             if (ahb) break;
-            if (tries < 2) usleep(2000);
+            if (tries < 39) usleep(tries < 4 ? 4000 : 8000);
         }
         G.AIBinder_decStrong(igba);
-    }
-    if (!ahb && G.ahb_allocate) {
+    } else if (G.ahb_allocate) {
         AHardwareBuffer_Desc desc;
         memset(&desc, 0, sizeof(desc));
         desc.width = c->width;
@@ -2640,7 +2639,8 @@ static void *v4l2_worker(void *arg) {
                     }
                     continue;
                 }
-                send_work_done(c, fidx, ts, cust, wflags, ahb);
+                uint32_t out_flags = ahb ? wflags : (wflags | 1u /* FLAG_DROP_FRAME */);
+                send_work_done(c, fidx, ts, cust, out_flags, ahb);
                 if (ahb) G.ahb_release(ahb);
                 if (!(buf.flags & V4L2_BUF_FLAG_LAST) && !c->cap_dmabuf) {
                     xioctl(c->vfd, VIDIOC_QBUF, &buf);
