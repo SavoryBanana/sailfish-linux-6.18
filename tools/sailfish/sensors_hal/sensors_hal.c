@@ -13,6 +13,7 @@
 #include <linux/futex.h>
 #include <linux/gpio.h>
 #include <linux/spi/spidev.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -515,8 +517,16 @@ static int g_spi_fd = -1;
 static int g_boot0_fd = -1;
 static int g_nreset_fd = -1;
 static int g_wakeup_fd = -1;
+static int g_wake_efd = -1;
 static uint32_t g_seq = 1;
 static bool g_nh_ready = false;
+
+static void signal_worker(void) {
+    if (g_wake_efd >= 0) {
+        uint64_t one = 1;
+        (void)write(g_wake_efd, &one, sizeof(one));
+    }
+}
 
 static int nanohub_xfer_locked(uint32_t reason, const uint8_t *payload, uint8_t plen,
                                uint32_t *out_reason, uint8_t *out_data, size_t out_max) {
@@ -536,7 +546,7 @@ static int nanohub_xfer_locked(uint32_t reason, const uint8_t *payload, uint8_t 
     memcpy(tx + hdr_and_data, &crc, 4);
 
     set_gpio_val(g_wakeup_fd, 0);
-    usleep(500);
+    usleep(1000);
 
     uint8_t dummy_rx[280];
     memset(dummy_rx, 0xff, sizeof(dummy_rx));
@@ -605,16 +615,17 @@ static void nanohub_send_config_locked(const sensor_desc_t *s, uint8_t cmd) {
     } cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.evt_type = EVT_NO_SENSOR_CONFIG_EVENT;
-    cfg.latency = 0; /* immediate delivery for responsive prox/gyro/accel */
+    cfg.latency = 0; /* immediate delivery for responsive auto-rotate/prox/gyro */
     if (s->flags & 2) {
         /* On-change sensors (ALS/PROX) use SENSOR_RATE_ONCHANGE = 0xFFFFFF01 */
         cfg.rate = 0xFFFFFF01U;
     } else {
-        int64_t p = s->period_ns > 0 ? s->period_ns : 20000000LL;
-        if (p < 5000000LL) p = 5000000LL;
+        int64_t p = s->period_ns > 0 ? s->period_ns : 25000000LL;
+        if (p < 25000000LL) p = 25000000LL; /* cap continuous sensors at 40 Hz to reduce PIO SPI IRQs */
+        if (p > 200000000LL) p = 200000000LL;
         uint64_t hz_q10 = (1000000000ULL * 1024ULL) / (uint64_t)p;
         if (hz_q10 < 1024ULL) hz_q10 = 1024ULL;
-        if (hz_q10 > 200ULL * 1024ULL) hz_q10 = 200ULL * 1024ULL;
+        if (hz_q10 > 40ULL * 1024ULL) hz_q10 = 40ULL * 1024ULL;
         cfg.rate = (uint32_t)hz_q10;
     }
     cfg.sensor_type = s->nh_type;
@@ -730,18 +741,38 @@ static void nanohub_handle_event(const uint8_t *data, int len) {
     }
 }
 
-static bool any_sensor_enabled(void) {
+static bool any_sensor_enabled_locked(void) {
     for (size_t i = 0; i < NUM_SENSORS; i++)
         if (g_sensors[i].enabled)
             return true;
     return false;
 }
 
-static bool any_continuous_enabled(void) {
+static bool any_continuous_enabled_locked(void) {
     for (size_t i = 0; i < NUM_SENSORS; i++)
         if (g_sensors[i].enabled && !(g_sensors[i].flags & 2))
             return true;
     return false;
+}
+
+static int compute_poll_timeout_ms_locked(void) {
+    if (!any_sensor_enabled_locked())
+        return 1000;
+    if (!any_continuous_enabled_locked())
+        return 150; /* on-change ALS/PROX only: low polling overhead */
+
+    int64_t min_p_ns = 200000000LL;
+    for (size_t i = 0; i < NUM_SENSORS; i++) {
+        if (g_sensors[i].enabled && !(g_sensors[i].flags & 2)) {
+            int64_t p = g_sensors[i].period_ns > 0 ? g_sensors[i].period_ns : 25000000LL;
+            if (p < min_p_ns)
+                min_p_ns = p;
+        }
+    }
+    int ms = (int)(min_p_ns / 1000000LL);
+    if (ms < 25) ms = 25;
+    if (ms > 200) ms = 200;
+    return ms;
 }
 
 static void nanohub_recover_locked(bool hard_reset) {
@@ -751,10 +782,10 @@ static void nanohub_recover_locked(bool hard_reset) {
     if (hard_reset) {
         kmsg_log("<4>sailfish_sensors_hal: Nanohub unresponsive — pulsing nRESET\n");
         set_gpio_val(g_nreset_fd, 0);
-        usleep(10000);
+        usleep(50000);
         set_gpio_val(g_nreset_fd, 1);
         pthread_mutex_unlock(&g_spi_lock);
-        usleep(1200000);
+        usleep(2600000);
         pthread_mutex_lock(&g_spi_lock);
 
         for (int i = 0; i < 120; i++) {
@@ -769,8 +800,10 @@ static void nanohub_recover_locked(bool hard_reset) {
     }
 
     for (size_t i = 0; i < NUM_SENSORS; i++) {
-        if (g_sensors[i].enabled)
+        if (g_sensors[i].enabled) {
             nanohub_send_config_locked(&g_sensors[i], CONFIG_CMD_ENABLE);
+            usleep(20000);
+        }
     }
 }
 
@@ -788,7 +821,7 @@ static void *nanohub_worker_fn(void *arg) {
     g_boot0_fd = req_gpio_out(g_chip_fd, 130, 0);
     g_nreset_fd = req_gpio_out(g_chip_fd, 38, 0);
     g_wakeup_fd = req_gpio_out(g_chip_fd, 24, 1);
-    usleep(10000);
+    usleep(20000);
     set_gpio_val(g_nreset_fd, 1);
     pthread_mutex_unlock(&g_spi_lock);
 
@@ -805,20 +838,44 @@ static void *nanohub_worker_fn(void *arg) {
 
     uint32_t rreason = 0;
     uint8_t buf[256];
-    int n = nanohub_xfer_locked(CMD_COMMS_GET_OS_HW_VERSIONS, NULL, 0, &rreason, buf, sizeof(buf));
-    if (n >= 12 && rreason == CMD_COMMS_GET_OS_HW_VERSIONS) {
-        uint16_t hw_type = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-        uint32_t bl_ver = 0;
-        memcpy(&bl_ver, buf + 8, 4);
-        char msg[128];
-        snprintf(msg, sizeof(msg),
-                 "<6>sailfish_sensors_hal: Nanohub ready (hw=0x%04x bl=0x%x)\n",
-                 hw_type, bl_ver);
-        kmsg_log(msg);
-        g_nh_ready = true;
-    } else {
-        kmsg_log("<3>sailfish_sensors_hal: Nanohub OS version query failed\n");
+    int n = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (attempt == 4) {
+            kmsg_log("<4>sailfish_sensors_hal: retrying Nanohub OS query after nRESET\n");
+            set_gpio_val(g_nreset_fd, 0);
+            usleep(50000);
+            set_gpio_val(g_nreset_fd, 1);
+            pthread_mutex_unlock(&g_spi_lock);
+            usleep(2600000);
+            pthread_mutex_lock(&g_spi_lock);
+        }
+        rreason = 0;
+        n = nanohub_xfer_locked(CMD_COMMS_GET_OS_HW_VERSIONS, NULL, 0, &rreason, buf, sizeof(buf));
+        if (n >= 12 && rreason == CMD_COMMS_GET_OS_HW_VERSIONS) {
+            uint16_t hw_type = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+            uint32_t bl_ver = 0;
+            memcpy(&bl_ver, buf + 8, 4);
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "<6>sailfish_sensors_hal: Nanohub ready (hw=0x%04x bl=0x%x, try=%d)\n",
+                     hw_type, bl_ver, attempt + 1);
+            kmsg_log(msg);
+            g_nh_ready = true;
+            break;
+        }
+        {
+            char dmsg[96];
+            snprintf(dmsg, sizeof(dmsg),
+                     "<4>sailfish_sensors_hal: OS query try=%d failed (n=%d rreason=0x%x)\n",
+                     attempt + 1, n, rreason);
+            kmsg_log(dmsg);
+        }
+        pthread_mutex_unlock(&g_spi_lock);
+        usleep(400000);
+        pthread_mutex_lock(&g_spi_lock);
     }
+    if (!g_nh_ready)
+        kmsg_log("<3>sailfish_sensors_hal: Nanohub OS version query failed after retries\n");
 
     /* Drain boot ALOG messages from STM32 FIFO */
     int boot_drained = 0;
@@ -838,28 +895,65 @@ static void *nanohub_worker_fn(void *arg) {
 
     /* Re-apply any sensors that Android already enabled while STM32 was booting */
     for (size_t i = 0; i < NUM_SENSORS && g_nh_ready; i++) {
-        if (g_sensors[i].enabled)
+        if (g_sensors[i].enabled) {
             nanohub_send_config_locked(&g_sensors[i], CONFIG_CMD_ENABLE);
+            usleep(20000);
+        }
     }
     pthread_mutex_unlock(&g_spi_lock);
 
     int spi_fail_streak = 0;
     int hard_reset_fails = 0;
-    int empty_cont_streak = 0;
+    uint64_t last_evt_ns = boottime_ns();
     bool soft_retried = false;
 
     for (;;) {
-        if (!g_nh_ready || !any_sensor_enabled()) {
+        pthread_mutex_lock(&g_spi_lock);
+        bool ready = g_nh_ready;
+        bool any_en = any_sensor_enabled_locked();
+        bool cont_en = any_continuous_enabled_locked();
+        int timeout_ms = compute_poll_timeout_ms_locked();
+        pthread_mutex_unlock(&g_spi_lock);
+
+        if (!ready || !any_en) {
             spi_fail_streak = 0;
-            empty_cont_streak = 0;
             soft_retried = false;
-            usleep(100000);
+            last_evt_ns = boottime_ns();
+            timeout_ms = 1000;
+        } else if (hard_reset_fails >= 3) {
+            timeout_ms = 5000; /* Nanohub dead: 0 SPI IRQ storm */
+        }
+
+        struct pollfd pfds[1];
+        nfds_t npfds = 0;
+        if (g_wake_efd >= 0) {
+            pfds[0].fd = g_wake_efd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            npfds = 1;
+        }
+
+        if (npfds > 0) {
+            (void)poll(pfds, npfds, timeout_ms);
+            if (pfds[0].revents & POLLIN) {
+                uint64_t tmp = 0;
+                (void)read(g_wake_efd, &tmp, sizeof(tmp));
+            }
+        } else {
+            usleep((useconds_t)timeout_ms * 1000U);
+        }
+
+        pthread_mutex_lock(&g_spi_lock);
+        if (!g_nh_ready || !any_sensor_enabled_locked()) {
+            pthread_mutex_unlock(&g_spi_lock);
             continue;
         }
-        pthread_mutex_lock(&g_spi_lock);
+        cont_en = any_continuous_enabled_locked();
+
         int got_any = 0;
         int last_n = 0;
-        for (int burst = 0; burst < 24; burst++) {
+        int max_burst = 12;
+        for (int burst = 0; burst < max_burst; burst++) {
             uint64_t now = boottime_ns();
             last_n = nanohub_xfer_locked(CMD_COMMS_READ_EVENT, (const uint8_t *)&now, 8,
                                          &rreason, buf, sizeof(buf));
@@ -869,16 +963,23 @@ static void *nanohub_worker_fn(void *arg) {
             nanohub_handle_event(buf, last_n);
         }
 
+        uint64_t now_ns = boottime_ns();
         if (got_any > 0) {
             spi_fail_streak = 0;
             hard_reset_fails = 0;
-            empty_cont_streak = 0;
+            last_evt_ns = now_ns;
             soft_retried = false;
         } else if (last_n < 0) {
             spi_fail_streak++;
-            if (spi_fail_streak >= 5) {
+            if (spi_fail_streak == 5) {
+                char fm[96];
+                snprintf(fm, sizeof(fm),
+                         "<4>sailfish_sensors_hal: read_evt fail streak=5 (n=%d rreason=0x%x)\n",
+                         last_n, rreason);
+                kmsg_log(fm);
+            }
+            if (spi_fail_streak >= 10) {
                 spi_fail_streak = 0;
-                empty_cont_streak = 0;
                 soft_retried = false;
                 if (hard_reset_fails < 3) {
                     hard_reset_fails++;
@@ -888,27 +989,18 @@ static void *nanohub_worker_fn(void *arg) {
         } else {
             spi_fail_streak = 0;
             hard_reset_fails = 0;
-            if (any_continuous_enabled()) {
-                empty_cont_streak++;
-                if (empty_cont_streak >= 250) {
-                    empty_cont_streak = 0;
-                    nanohub_recover_locked(soft_retried);
-                    soft_retried = !soft_retried;
-                }
-            } else {
-                empty_cont_streak = 0;
+            if (cont_en && (now_ns - last_evt_ns) > 5000000000ULL) {
+                last_evt_ns = now_ns;
+                nanohub_recover_locked(soft_retried);
+                soft_retried = !soft_retried;
+            } else if (!cont_en) {
+                last_evt_ns = now_ns;
                 soft_retried = false;
             }
         }
         pthread_mutex_unlock(&g_spi_lock);
-        if (hard_reset_fails >= 3)
-            usleep(5000000); /* 5s backoff when Nanohub is dead: 0 SPI IRQ storm */
-        else if (last_n < 0)
-            usleep(200000);  /* 200ms backoff during transient SPI errors */
-        else if (got_any)
-            usleep(5000);
-        else
-            usleep(any_continuous_enabled() ? 15000 : 50000);
+        if (last_n < 0)
+            usleep(200000); /* 200ms backoff during transient SPI errors */
     }
     return NULL;
 }
@@ -993,6 +1085,7 @@ static int32_t isensors_on_transact(AIBinder *binder, uint32_t code,
         s->enabled = enabled;
         nanohub_send_config_locked(s, enabled ? CONFIG_CMD_ENABLE : CONFIG_CMD_DISABLE);
         pthread_mutex_unlock(&g_spi_lock);
+        signal_worker();
         {
             char msg[96];
             snprintf(msg, sizeof(msg), "<6>sailfish_sensors_hal: activate(h=%d %s) -> %d\n",
@@ -1017,6 +1110,7 @@ static int32_t isensors_on_transact(AIBinder *binder, uint32_t code,
         if (s->enabled)
             nanohub_send_config_locked(s, CONFIG_CMD_ENABLE);
         pthread_mutex_unlock(&g_spi_lock);
+        signal_worker();
         return write_status(out, g_ndk.AStatus_newOk());
     }
 
@@ -1080,6 +1174,8 @@ int main(void) {
         usleep(250000);
 
     kmsg_log("<6>sailfish_sensors_hal: registered ISensors/default (V3, 6 Nanohub sensors)\n");
+
+    g_wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     pthread_t th;
     if (pthread_create(&th, NULL, nanohub_worker_fn, NULL) == 0)
