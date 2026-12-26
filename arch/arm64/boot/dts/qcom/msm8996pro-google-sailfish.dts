@@ -1039,11 +1039,11 @@
 				};
 				map2 {
 					trip = <&skin_high>;
-					cooling-device = <&cpu0 4 8>, <&cpu2 8 12>;
+					cooling-device = <&cpu0 4 8>, <&cpu2 8 12>, <&gpu 1 1>;
 				};
 				map3 {
 					trip = <&skin_crit>;
-					cooling-device = <&cpu0 8 12>, <&cpu2 12 16>;
+					cooling-device = <&cpu0 8 12>, <&cpu2 12 16>, <&gpu 1 2>;
 				};
 			};
 		};
