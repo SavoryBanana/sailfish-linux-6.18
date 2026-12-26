@@ -17,6 +17,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,wcd9335.h>
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
 #include <dt-bindings/thermal/thermal.h>
 
 / {
@@ -515,6 +516,11 @@
 };
 
 &cluster1_opp {
+	/delete-node/ opp-1785600000;
+	/delete-node/ opp-1804800000;
+	/delete-node/ opp-1824000000;
+	/delete-node/ opp-1900800000;
+	/delete-node/ opp-1920000000;
 	/delete-node/ opp-1977600000;
 	/delete-node/ opp-2054400000;
 	/delete-node/ opp-2150400000;
@@ -965,25 +971,101 @@
 	vdd-gfx-supply = <&vdd_gfx>;
 };
 
+&pm8994_vadc {
+	channel@74 {
+		reg = <VADC_LR_MUX5_PU1_AMUX_THM2>;
+		label = "emmc_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+	};
+};
+
 / {
+	emmc_therm_sensor: thermal-sensor-emmc {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8994_vadc VADC_LR_MUX5_PU1_AMUX_THM2>;
+		io-channel-names = "sensor-channel";
+	};
+
 	thermal-zones {
+		/*
+		 * Calibrated from live sailfish readings (50.9C idle, 67.8C heavy load):
+		 * mirrors stock 3.18 thermal-engine.conf emmc_therm curve (+12-14C offset)
+		 * so normal idle/gaming stays responsive while capping sustained skin soak.
+		 */
+		emmc-skin-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&emmc_therm_sensor>;
+
+			trips {
+				skin_warm: trip-skin-warm {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				skin_hot: trip-skin-hot {
+					temperature = <64000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				skin_high: trip-skin-high {
+					temperature = <68000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				skin_crit: trip-skin-crit {
+					temperature = <72000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+				skin_crit_shutdown: trip-skin-shutdown {
+					temperature = <76000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&skin_warm>;
+					cooling-device = <&cpu2 0 4>;
+				};
+				map1 {
+					trip = <&skin_hot>;
+					cooling-device = <&cpu0 0 4>, <&cpu2 4 8>;
+				};
+				map2 {
+					trip = <&skin_high>;
+					cooling-device = <&cpu0 4 8>, <&cpu2 8 12>;
+				};
+				map3 {
+					trip = <&skin_crit>;
+					cooling-device = <&cpu0 8 12>, <&cpu2 12 16>;
+				};
+			};
+		};
+
 		cpu0-thermal {
 			polling-delay = <1000>;
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <250>;
+			sustainable-power = <2500>;
 
 			trips {
 				cpu0_alert0: trip-point0 {
-					temperature = <80000>;
+					temperature = <88000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu0_alert1: trip-point1 {
-					temperature = <86000>;
+					temperature = <93000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu0_alert2: trip-point2 {
-					temperature = <92000>;
+					temperature = <98000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -992,36 +1074,37 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu0_alert0>;
-					cooling-device = <&cpu0 0 6>;
+					cooling-device = <&cpu0 0 4>;
 				};
 				map1 {
 					trip = <&cpu0_alert1>;
-					cooling-device = <&cpu0 6 12>;
+					cooling-device = <&cpu0 4 8>;
 				};
 				map2 {
 					trip = <&cpu0_alert2>;
-					cooling-device = <&cpu0 12 THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
 				};
 			};
 		};
 
 		cpu1-thermal {
 			polling-delay = <1000>;
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <250>;
+			sustainable-power = <2500>;
 
 			trips {
 				cpu1_alert0: trip-point0 {
-					temperature = <80000>;
+					temperature = <88000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu1_alert1: trip-point1 {
-					temperature = <86000>;
+					temperature = <93000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu1_alert2: trip-point2 {
-					temperature = <92000>;
+					temperature = <98000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -1030,36 +1113,37 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu1_alert0>;
-					cooling-device = <&cpu0 0 6>;
+					cooling-device = <&cpu0 0 4>;
 				};
 				map1 {
 					trip = <&cpu1_alert1>;
-					cooling-device = <&cpu0 6 12>;
+					cooling-device = <&cpu0 4 8>;
 				};
 				map2 {
 					trip = <&cpu1_alert2>;
-					cooling-device = <&cpu0 12 THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
 				};
 			};
 		};
 
 		cpu2-thermal {
 			polling-delay = <1000>;
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <250>;
+			sustainable-power = <3500>;
 
 			trips {
 				cpu2_alert0: trip-point0 {
-					temperature = <80000>;
+					temperature = <88000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu2_alert1: trip-point1 {
-					temperature = <86000>;
+					temperature = <93000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu2_alert2: trip-point2 {
-					temperature = <92000>;
+					temperature = <98000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -1068,36 +1152,37 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu2_alert0>;
-					cooling-device = <&cpu2 0 8>;
+					cooling-device = <&cpu2 0 6>;
 				};
 				map1 {
 					trip = <&cpu2_alert1>;
-					cooling-device = <&cpu2 8 16>;
+					cooling-device = <&cpu2 6 12>;
 				};
 				map2 {
 					trip = <&cpu2_alert2>;
-					cooling-device = <&cpu2 16 THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu2 12 THERMAL_NO_LIMIT>;
 				};
 			};
 		};
 
 		cpu3-thermal {
 			polling-delay = <1000>;
-			polling-delay-passive = <1000>;
+			polling-delay-passive = <250>;
+			sustainable-power = <3500>;
 
 			trips {
 				cpu3_alert0: trip-point0 {
-					temperature = <80000>;
+					temperature = <88000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu3_alert1: trip-point1 {
-					temperature = <86000>;
+					temperature = <93000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu3_alert2: trip-point2 {
-					temperature = <92000>;
+					temperature = <98000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -1106,15 +1191,15 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu3_alert0>;
-					cooling-device = <&cpu2 0 8>;
+					cooling-device = <&cpu2 0 6>;
 				};
 				map1 {
 					trip = <&cpu3_alert1>;
-					cooling-device = <&cpu2 8 16>;
+					cooling-device = <&cpu2 6 12>;
 				};
 				map2 {
 					trip = <&cpu3_alert2>;
-					cooling-device = <&cpu2 16 THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu2 12 THERMAL_NO_LIMIT>;
 				};
 			};
 		};
