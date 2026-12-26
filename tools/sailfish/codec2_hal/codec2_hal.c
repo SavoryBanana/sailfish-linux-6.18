@@ -4091,7 +4091,7 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
                                                    (uint32_t)bb->buf_id,
                                                    bb->ts_us, &raw_nh, &bp_data);
                         if (rc == 0 && raw_nh) {
-                            const native_handle_t *nh = (const native_handle_t *)raw_nh;
+                            native_handle_t *nh = (native_handle_t *)raw_nh;
                             if (nh->numFds > 0 && nh->data[0] >= 0) {
                                 if (is_enc && nh->numInts >= 6 &&
                                     (uint32_t)nh->data[nh->numFds] == 0x53464735u) {
@@ -4106,6 +4106,16 @@ static int32_t comp_on_transact(AIBinder *binder, uint32_t code,
                                                   &qi.data, &qi.len);
                                 }
                             }
+                            /* ClientManager::receive() returns a freshly cloned native_handle_t;
+                             * close its dup'd dmabuf FD(s) and free the handle so we never exhaust
+                             * the 32K process FD limit. */
+                            for (int f = 0; f < nh->numFds; f++) {
+                                if (nh->data[f] >= 0) {
+                                    close(nh->data[f]);
+                                    nh->data[f] = -1;
+                                }
+                            }
+                            free(nh);
                         }
                         if (bp_data.ctrl && G.cpp_release_shared)
                             G.cpp_release_shared(bp_data.ctrl);
