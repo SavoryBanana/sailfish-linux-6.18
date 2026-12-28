@@ -880,7 +880,7 @@ static void set_backlight_sysfs(int bl_power, int brightness) {
     }
 }
 
-static int g_last_brightness = 180;
+static int g_last_brightness = -1;
 static int g_commit_ok_logs = 0;
 static int g_hw_overlay_logs = 0;
 static int g_commit_err_logs = 0;
