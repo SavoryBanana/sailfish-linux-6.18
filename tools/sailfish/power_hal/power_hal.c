@@ -343,25 +343,25 @@ static void apply_profile_locked(int profile) {
 
     switch (profile) {
     case PROFILE_LAUNCH:
-        p0_min = "1324800\n";
-        p2_min = "1747200\n";
-        gpu_min = "401800000\n";
-        uclamp_min = "90\n";
-        fg_uclamp_min = "70\n";
+        p0_min = "1056000\n";
+        p2_min = "1324800\n";
+        gpu_min = "315000000\n";
+        uclamp_min = "65\n";
+        fg_uclamp_min = "50\n";
         break;
     case PROFILE_EXPENSIVE:
-        p0_min = "768000\n";
-        p2_min = "1113600\n";
-        gpu_min = "315000000\n";
-        uclamp_min = "45\n";
-        fg_uclamp_min = "35\n";
+        p0_min = "691200\n";
+        p2_min = "940800\n";
+        gpu_min = "214000000\n";
+        uclamp_min = "30\n";
+        fg_uclamp_min = "25\n";
         break;
     case PROFILE_INTERACTION:
-        p0_min = "844800\n";
-        p2_min = "1190400\n";
-        gpu_min = "315000000\n";
-        uclamp_min = "55\n";
-        fg_uclamp_min = "40\n";
+        p0_min = "691200\n";
+        p2_min = "940800\n";
+        gpu_min = "214000000\n";
+        uclamp_min = "35\n";
+        fg_uclamp_min = "25\n";
         break;
     case PROFILE_IDLE:
         uclamp_min = "0\n";
@@ -456,8 +456,8 @@ static void handle_set_boost(int32_t boost_type, int32_t duration_ms) {
         return;
 
     int32_t ms = duration_ms;
-    if (ms <= 0 || ms < 300) ms = 300;
-    if (ms > 1200) ms = 1200;
+    if (ms <= 0 || ms < 250) ms = 250;
+    if (ms > 600) ms = 600;
 
     int64_t until = mono_ns() + (int64_t)ms * 1000000LL;
     pthread_mutex_lock(&g_pwr.lock);
@@ -480,7 +480,7 @@ static void handle_set_mode(int32_t mode_type, bool enabled) {
         g_pwr.low_power = enabled;
         break;
     case MODE_LAUNCH:
-        g_pwr.launch_until_ns = enabled ? (now + 5000000000LL) : 0;
+        g_pwr.launch_until_ns = enabled ? (now + 2000000000LL) : 0;
         break;
     case MODE_EXPENSIVE_RENDERING:
         g_pwr.expensive_rendering = enabled;
