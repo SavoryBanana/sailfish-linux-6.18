@@ -105,6 +105,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static AIBinder_Class *g_cb_class = NULL;
 static AIBinder *g_cb = NULL;
 static int g_last_online = -1;
+static int g_last_data = -1;
 
 static void kmsg_log(const char *msg) {
     int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
@@ -132,7 +133,26 @@ static bool read_usb_online(void) {
     return false;
 }
 
-static void write_port_status(AParcel *p, bool online) {
+static bool read_usb_data_connected(void) {
+    static const char *const paths[] = {
+        "/sys/class/udc/6a00000.usb/state",
+        "/sys/class/android_usb/android0/state",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[32] = {0};
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0)
+                return (strncmp(buf, "configured", 10) == 0 ||
+                        strncmp(buf, "CONFIGURED", 10) == 0);
+        }
+    }
+    return false;
+}
+
+static void write_port_status(AParcel *p, bool online, bool data_conn) {
     /* Non-null parcelable marker */
     g_ndk.writeInt32(p, 1);
     int32_t start = g_ndk.getDataPosition(p);
@@ -140,8 +160,8 @@ static void write_port_status(AParcel *p, bool online) {
 
     /* 1. String portName */
     g_ndk.writeString(p, "port0", 5);
-    /* 2. PortDataRole currentDataRole */
-    g_ndk.writeByte(p, online ? DATA_ROLE_DEVICE : DATA_ROLE_NONE);
+    /* 2. PortDataRole currentDataRole (only DEVICE when UDC is actually configured) */
+    g_ndk.writeByte(p, (online && data_conn) ? DATA_ROLE_DEVICE : DATA_ROLE_NONE);
     /* 3. PortPowerRole currentPowerRole */
     g_ndk.writeByte(p, online ? POWER_ROLE_SINK : POWER_ROLE_NONE);
     /* 4. PortMode currentMode */
@@ -170,7 +190,7 @@ static void write_port_status(AParcel *p, bool online) {
     /* 15. boolean powerTransferLimited */
     g_ndk.writeBool(p, false);
     /* 16. PowerBrickStatus powerBrickStatus */
-    g_ndk.writeByte(p, online ? 1 /* CONNECTED */ : 2 /* NOT_CONNECTED */);
+    g_ndk.writeByte(p, (online && !data_conn) ? 1 /* CONNECTED */ : 2 /* NOT_CONNECTED */);
 
     int32_t end = g_ndk.getDataPosition(p);
     g_ndk.setDataPosition(p, start);
@@ -178,7 +198,7 @@ static void write_port_status(AParcel *p, bool online) {
     g_ndk.setDataPosition(p, end);
 }
 
-static void send_port_status(AIBinder *cb, bool online, int64_t tx_id, bool also_query_ack) {
+static void send_port_status(AIBinder *cb, bool online, bool data_conn, int64_t tx_id, bool also_query_ack) {
     if (!cb) return;
 
     AParcel *in = NULL;
@@ -186,14 +206,14 @@ static void send_port_status(AIBinder *cb, bool online, int64_t tx_id, bool also
     if (g_ndk.prepareTransaction(cb, &in) == STATUS_OK_VAL && in) {
         /* PortStatus[] currentPortStatus (length = 1) */
         g_ndk.writeInt32(in, 1);
-        write_port_status(in, online);
+        write_port_status(in, online, data_conn);
         /* Status retval */
         g_ndk.writeInt32(in, USB_STATUS_SUCCESS);
         int32_t trc = g_ndk.transact(cb, CB_NOTIFY_PORT_STATUS_CHANGE, &in, &out, FLAG_ONEWAY);
         if (out) g_ndk.AParcel_delete(out);
         char msg[96];
-        snprintf(msg, sizeof(msg), "<6>sailfish_usb_hal: notifyPortStatus(online=%d) -> rc=%d\n",
-                 online ? 1 : 0, trc);
+        snprintf(msg, sizeof(msg), "<6>sailfish_usb_hal: notifyPortStatus(online=%d,data=%d) -> rc=%d\n",
+                 online ? 1 : 0, data_conn ? 1 : 0, trc);
         kmsg_log(msg);
     }
 
@@ -214,12 +234,14 @@ static void *monitor_thread(void *arg) {
     (void)arg;
     for (;;) {
         bool online = read_usb_online();
+        bool data_conn = online ? read_usb_data_connected() : false;
         AIBinder *cb = NULL;
         bool changed = false;
 
         pthread_mutex_lock(&g_lock);
-        if (g_cb && (int)online != g_last_online) {
+        if (g_cb && ((int)online != g_last_online || (int)data_conn != g_last_data)) {
             g_last_online = (int)online;
+            g_last_data = (int)data_conn;
             cb = g_cb;
             g_ndk.AIBinder_incStrong(cb);
             changed = true;
@@ -227,7 +249,7 @@ static void *monitor_thread(void *arg) {
         pthread_mutex_unlock(&g_lock);
 
         if (changed && cb) {
-            send_port_status(cb, online, 0, false);
+            send_port_status(cb, online, data_conn, 0, false);
             g_ndk.AIBinder_decStrong(cb);
         }
         usleep(250000);
@@ -256,13 +278,16 @@ static int32_t iusb_on_transact(AIBinder *binder, uint32_t code,
             if (g_cb) g_ndk.AIBinder_decStrong(g_cb);
             g_cb = cb;
             g_last_online = -1;
+            g_last_data = -1;
             pthread_mutex_unlock(&g_lock);
             if (cb) {
                 bool online = read_usb_online();
+                bool data_conn = online ? read_usb_data_connected() : false;
                 pthread_mutex_lock(&g_lock);
                 g_last_online = (int)online;
+                g_last_data = (int)data_conn;
                 pthread_mutex_unlock(&g_lock);
-                send_port_status(cb, online, 0, false);
+                send_port_status(cb, online, data_conn, 0, false);
             }
         }
         return STATUS_OK_VAL;
@@ -280,10 +305,12 @@ static int32_t iusb_on_transact(AIBinder *binder, uint32_t code,
         pthread_mutex_unlock(&g_lock);
         if (cb) {
             bool online = read_usb_online();
+            bool data_conn = online ? read_usb_data_connected() : false;
             pthread_mutex_lock(&g_lock);
             g_last_online = (int)online;
+            g_last_data = (int)data_conn;
             pthread_mutex_unlock(&g_lock);
-            send_port_status(cb, online, tx_id, true);
+            send_port_status(cb, online, data_conn, tx_id, true);
             g_ndk.AIBinder_decStrong(cb);
         }
         return STATUS_OK_VAL;

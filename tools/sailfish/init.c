@@ -3695,8 +3695,6 @@ static bool prepare_android_rootfs(bool for_shell) {
         "if [ \"$ACTION\" = \"init_port\" ]; then\n"
         "  chmod 0777 /dev/usb-ffs/mtp /dev/usb-ffs/ptp 2>/dev/null || true\n"
         "  chmod 0666 /dev/usb-ffs/mtp/ep0 /dev/usb-ffs/ptp/ep0 2>/dev/null || true\n"
-        "  /system/bin/dumpsys usb add-port port0 ufp 2>/dev/null || true\n"
-        "  /system/bin/dumpsys usb connect-port port0 ufp sink device 2>/dev/null || true\n"
         "  exit 0\n"
         "fi\n"
         "[ -z \"$UDC\" ] && UDC=\"$(ls /sys/class/udc 2>/dev/null | head -n 1)\"\n"
