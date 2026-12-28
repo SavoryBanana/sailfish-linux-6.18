@@ -922,11 +922,11 @@
 };
 
 &pmi8994_charger {
-	qcom,fast-charge-current-limit = <1500000>;
-	qcom,fast-charge-safe-current = <1500000>;
-	qcom,fast-charge-high-threshold-voltage = <4350000>;
-	qcom,fast-charge-safe-voltage = <4350000>;
-	usb-charge-current-limit = <1500000>;
+	qcom,fast-charge-current-limit = <2600000>;
+	qcom,fast-charge-safe-current = <2600000>;
+	qcom,fast-charge-high-threshold-voltage = <4400000>;
+	qcom,fast-charge-safe-voltage = <4400000>;
+	usb-charge-current-limit = <3000000>;
 	qcom,disable-dc;
 	status = "okay";
 };

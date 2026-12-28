@@ -220,6 +220,7 @@ struct smbb_charger {
 	unsigned int attr[_ATTR_CNT];
 
 	struct power_supply *usb_psy;
+	struct power_supply_desc usb_desc;
 	struct power_supply *dc_psy;
 	struct power_supply *bat_psy;
 	struct regmap *regmap;
@@ -1208,8 +1209,9 @@ static int smbchg_enable_charging(struct smbb_charger *chg)
  */
 static void smbchg_update_thermal_charging(struct smbb_charger *chg, int temp_decidegc)
 {
-	static const unsigned int fcc_idx_by_state[] = { 12, 2, 0 };
-	static const unsigned int fcc_ma_by_state[]  = { 1500, 500, 300 };
+	/* Stock Pixel 1 curve: 2500mA normal (<40C), 1200mA warm (>=42C), 500mA hot (>=45C) */
+	static const unsigned int fcc_idx_by_state[] = { 22, 9, 2 };
+	static const unsigned int fcc_ma_by_state[]  = { 2500, 1200, 500 };
 	int next = chg->therm_chg_state;
 
 	if (!chg->is_smbchg || !chg->fg_sram_inited)
@@ -1464,9 +1466,33 @@ static int smbb_usbin_get_property(struct power_supply *psy,
 	int rc = 0;
 
 	if (chg->is_smbchg) {
+		unsigned int idev = 0;
+		bool present = smbchg_is_usb_present(chg);
+		enum power_supply_usb_type utype = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+		if (present && !regmap_read(chg->regmap, chg->addr + SMBCHG_MISC_IDEV_STS, &idev)) {
+			if (idev & (BIT(5) | BIT(7))) {
+				utype = POWER_SUPPLY_USB_TYPE_DCP;
+				chg->usb_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
+			} else if (idev & BIT(6)) {
+				utype = POWER_SUPPLY_USB_TYPE_CDP;
+				chg->usb_desc.type = POWER_SUPPLY_TYPE_USB_CDP;
+			} else if (idev & BIT(4)) {
+				utype = POWER_SUPPLY_USB_TYPE_SDP;
+				chg->usb_desc.type = POWER_SUPPLY_TYPE_USB;
+			} else {
+				chg->usb_desc.type = POWER_SUPPLY_TYPE_USB;
+			}
+		} else {
+			chg->usb_desc.type = POWER_SUPPLY_TYPE_USB;
+		}
+
 		switch (psp) {
 		case POWER_SUPPLY_PROP_ONLINE:
-			val->intval = smbchg_is_usb_present(chg);
+			val->intval = present;
+			break;
+		case POWER_SUPPLY_PROP_USB_TYPE:
+			val->intval = utype;
 			break;
 		case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 			val->intval = smbchg_get_usb_icl_ua(chg);
@@ -1748,7 +1774,7 @@ static int smbb_battery_get_property(struct power_supply *psy,
 		int ua = 0;
 
 		if (chg->is_smbchg && !fg_read_ibat_ua(chg, &ua))
-			val->intval = ua;
+			val->intval = -ua; /* Android: positive = charging, negative = discharging */
 		else
 			val->intval = 0;
 		rc = 0;
@@ -1895,11 +1921,22 @@ static const struct power_supply_desc bat_psy_desc = {
 	.property_is_writeable = smbb_battery_writable_property,
 };
 
+static enum power_supply_property smbb_usb_properties[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
+};
+
 static const struct power_supply_desc usb_psy_desc = {
 	.name = "smbb-usbin",
 	.type = POWER_SUPPLY_TYPE_USB,
-	.properties = smbb_charger_properties,
-	.num_properties = ARRAY_SIZE(smbb_charger_properties),
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
+		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_CDP),
+	.properties = smbb_usb_properties,
+	.num_properties = ARRAY_SIZE(smbb_usb_properties),
 	.get_property = smbb_usbin_get_property,
 	.set_property = smbb_usbin_set_property,
 	.property_is_writeable = smbb_charger_writable_property,
@@ -2049,8 +2086,9 @@ static int smbb_charger_probe(struct platform_device *pdev)
 	usb_cfg.drv_data = chg;
 	usb_cfg.supplied_to = smbb_bif;
 	usb_cfg.num_supplicants = ARRAY_SIZE(smbb_bif);
+	chg->usb_desc = usb_psy_desc;
 	chg->usb_psy = devm_power_supply_register(&pdev->dev,
-						  &usb_psy_desc,
+						  &chg->usb_desc,
 						  &usb_cfg);
 	if (IS_ERR(chg->usb_psy)) {
 		dev_err(&pdev->dev, "failed to register USB power supply\n");
@@ -2084,7 +2122,7 @@ static int smbb_charger_probe(struct platform_device *pdev)
 
 	if (chg->is_smbchg) {
 		char regdump[768];
-		int fcc_idx = 12; /* 1500 mA in smbchg_fcc_ma_8996[] */
+		int fcc_idx = 22; /* 2500 mA in smbchg_fcc_ma_8996[] (stock Pixel 1 ~2600 mA) */
 
 		/* Configure Sailfish FG thermistor coefficients and JEITA bounds before enabling */
 		smbchg_init_fg_sram(chg);
