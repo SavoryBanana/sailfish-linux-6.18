@@ -78,6 +78,7 @@ enum {
 /* android.hardware.power.Mode */
 enum {
     MODE_DOUBLE_TAP_TO_WAKE = 0,
+    MODE_LOW_POWER = 1,
     MODE_LAUNCH = 5,
     MODE_EXPENSIVE_RENDERING = 6,
     MODE_INTERACTIVE = 7,
@@ -96,6 +97,7 @@ static const int64_t SUPPORTED_BOOSTS_MASK =
 
 static const int64_t SUPPORTED_MODES_MASK =
     (1LL << MODE_DOUBLE_TAP_TO_WAKE) |
+    (1LL << MODE_LOW_POWER) |
     (1LL << MODE_LAUNCH) |
     (1LL << MODE_EXPENSIVE_RENDERING) |
     (1LL << MODE_INTERACTIVE) |
@@ -220,11 +222,17 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     char gpu_min_path[128];
+    char gpu_max_path[128];
+    char p0_max_default[24];
+    char p2_max_default[24];
+    char gpu_max_default[24];
     bool has_uclamp_topapp;
     bool has_uclamp_fg;
     bool interactive;
     bool display_inactive;
     bool dt2w_enabled;
+    bool low_power;
+    bool low_power_applied;
     bool expensive_rendering;
     int64_t boost_until_ns;
     int64_t launch_until_ns;
@@ -254,6 +262,10 @@ static void discover_sysfs_nodes(void) {
             if (read_sysfs_ll(max_path, &max_hz) && max_hz >= 300000000LL) {
                 snprintf(g_pwr.gpu_min_path, sizeof(g_pwr.gpu_min_path),
                          "/sys/class/devfreq/%s/min_freq", de->d_name);
+                snprintf(g_pwr.gpu_max_path, sizeof(g_pwr.gpu_max_path),
+                         "/sys/class/devfreq/%s/max_freq", de->d_name);
+                snprintf(g_pwr.gpu_max_default, sizeof(g_pwr.gpu_max_default),
+                         "%lld\n", max_hz);
                 /* Speed up GPU devfreq polling from 50ms -> 5ms for blur/QS transitions */
                 char poll_path[160];
                 snprintf(poll_path, sizeof(poll_path),
@@ -285,8 +297,38 @@ static void discover_sysfs_nodes(void) {
     write_sysfs_str("/dev/cpuset/foreground/cpus", "0-3\n");
     write_sysfs_str("/dev/cpuset/top-app/cpus", "0-3\n");
 
+    long long p0_max = 0, p2_max = 0;
+    if (read_sysfs_ll("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", &p0_max) && p0_max > 0)
+        snprintf(g_pwr.p0_max_default, sizeof(g_pwr.p0_max_default), "%lld\n", p0_max);
+    if (read_sysfs_ll("/sys/devices/system/cpu/cpufreq/policy2/cpuinfo_max_freq", &p2_max) && p2_max > 0)
+        snprintf(g_pwr.p2_max_default, sizeof(g_pwr.p2_max_default), "%lld\n", p2_max);
+
     g_pwr.has_uclamp_topapp = (access("/dev/cpuctl/top-app/cpu.uclamp.min", W_OK) == 0);
     g_pwr.has_uclamp_fg = (access("/dev/cpuctl/foreground/cpu.uclamp.min", W_OK) == 0);
+}
+
+static void apply_low_power_limits_locked(bool enabled) {
+    if (enabled == g_pwr.low_power_applied) return;
+    g_pwr.low_power_applied = enabled;
+    g_pwr.active_profile = -1;
+
+    if (enabled) {
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1056000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", "1132800\n");
+        if (g_pwr.gpu_max_path[0])
+            write_sysfs_str(g_pwr.gpu_max_path, "315000000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "10000\n");
+        kmsg_log("sailfish_power_hal: LOW_POWER enabled (CPU 1.06/1.13GHz, GPU 315MHz, rate_limit 10ms)\n");
+    } else {
+        if (g_pwr.p0_max_default[0])
+            write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", g_pwr.p0_max_default);
+        if (g_pwr.p2_max_default[0])
+            write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", g_pwr.p2_max_default);
+        if (g_pwr.gpu_max_path[0] && g_pwr.gpu_max_default[0])
+            write_sysfs_str(g_pwr.gpu_max_path, g_pwr.gpu_max_default);
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
+        kmsg_log("sailfish_power_hal: LOW_POWER disabled (restored full CPU/GPU limits, rate_limit 4ms)\n");
+    }
 }
 
 static void apply_profile_locked(int profile) {
@@ -335,7 +377,7 @@ static void apply_profile_locked(int profile) {
     if (g_pwr.gpu_min_path[0])
         write_sysfs_str(g_pwr.gpu_min_path, gpu_min);
     write_sysfs_str("/sys/bus/platform/devices/b00000.gpu/power/control",
-                    (profile == PROFILE_SLEEP) ? "auto\n" : "on\n");
+                    (profile == PROFILE_SLEEP || g_pwr.low_power) ? "auto\n" : "on\n");
     if (g_pwr.has_uclamp_topapp)
         write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.min", uclamp_min);
     if (g_pwr.has_uclamp_fg)
@@ -350,6 +392,13 @@ static int compute_profile_locked(int64_t now, int64_t *next_expiry_out) {
         g_pwr.launch_until_ns = 0;
         *next_expiry_out = 0;
         return PROFILE_SLEEP;
+    }
+
+    if (g_pwr.low_power) {
+        g_pwr.boost_until_ns = 0;
+        g_pwr.launch_until_ns = 0;
+        *next_expiry_out = 0;
+        return PROFILE_IDLE;
     }
 
     if (g_pwr.launch_until_ns > now) {
@@ -383,6 +432,7 @@ static void *power_worker_fn(void *arg) {
         int64_t now = mono_ns();
         int64_t next_exp = 0;
         int prof = compute_profile_locked(now, &next_exp);
+        apply_low_power_limits_locked(g_pwr.low_power);
         apply_profile_locked(prof);
 
         if (next_exp > now) {
@@ -425,6 +475,9 @@ static void handle_set_mode(int32_t mode_type, bool enabled) {
     switch (mode_type) {
     case MODE_DOUBLE_TAP_TO_WAKE:
         g_pwr.dt2w_enabled = enabled;
+        break;
+    case MODE_LOW_POWER:
+        g_pwr.low_power = enabled;
         break;
     case MODE_LAUNCH:
         g_pwr.launch_until_ns = enabled ? (now + 5000000000LL) : 0;
