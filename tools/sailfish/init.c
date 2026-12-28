@@ -3846,7 +3846,7 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "chmod 666 /dev/dri/* 2>/dev/null\n"
                     "touch /sys/devices/virtual/graphics/fb0/vsync_event 2>/dev/null\n"
                     "chmod 666 /sys/devices/virtual/graphics/fb0/vsync_event 2>/dev/null\n"
-                    "echo 96 > /sys/class/backlight/994000.dsi.0/brightness 2>/dev/null || true\n"
+                    "echo 30 > /sys/class/backlight/994000.dsi.0/brightness 2>/dev/null || true\n"
                     "if [ -b /dev/block/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then\n"
                     "    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true\n"
                     "    echo 2147483648 > /sys/block/zram0/disksize 2>/dev/null || true\n"
@@ -3924,7 +3924,6 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "        if [ \"$boot_done\" = \"1\" ] && [ \"$bootanim_stopped\" = \"0\" ]; then\n"
                     "            echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true\n"
                     "            echo 0 > /sys/class/backlight/994000.dsi.0/bl_power 2>/dev/null || true\n"
-                    "            echo 96 > /sys/class/backlight/994000.dsi.0/brightness 2>/dev/null || true\n"
                     "            /system/bin/cmd lock_settings set-disabled false 2>/dev/null || /system/bin/locksettings set-disabled false 2>/dev/null || true\n"
                     "            /system/bin/cmd input keyevent 224 2>/dev/null || true\n"
                     "            /system/bin/cmd window dismiss-keyguard 2>/dev/null || true\n"
@@ -4116,7 +4115,7 @@ static bool prepare_android_rootfs(bool for_shell) {
     chmod("/mnt/system_a/dev/dri/card1", 0666);
     chmod("/mnt/system_a/dev/dri/renderD128", 0666);
 
-    write_file_str("/sys/class/backlight/994000.dsi.0/brightness", "200\n");
+    /* Leave panel backlight at its dim initial value (30/255) until Android restores saved brightness. */
     int vfd = open("/sys/devices/virtual/graphics/fb0/vsync_event", O_WRONLY | O_CREAT, 0666);
     if (vfd >= 0) close(vfd);
     chmod("/sys/devices/virtual/graphics/fb0/vsync_event", 0666);
