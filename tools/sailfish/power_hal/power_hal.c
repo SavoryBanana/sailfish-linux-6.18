@@ -233,6 +233,7 @@ static struct {
     bool dt2w_enabled;
     bool low_power;
     bool low_power_applied;
+    bool sleep_limits_applied;
     bool expensive_rendering;
     int64_t boost_until_ns;
     int64_t launch_until_ns;
@@ -267,19 +268,31 @@ static void discover_sysfs_nodes(void) {
                 snprintf(g_pwr.gpu_max_default, sizeof(g_pwr.gpu_max_default),
                          "%lld\n", max_hz);
                 /* Speed up GPU devfreq polling from 50ms -> 5ms for blur/QS transitions */
-                char poll_path[160];
-                snprintf(poll_path, sizeof(poll_path),
+                char devfreq_node[160];
+                snprintf(devfreq_node, sizeof(devfreq_node),
                          "/sys/class/devfreq/%s/polling_interval", de->d_name);
-                write_sysfs_str(poll_path, "5\n");
+                write_sysfs_str(devfreq_node, "5\n");
                 break;
             }
         }
         closedir(d);
     }
 
-    /* Use a 4ms schedutil rate limit instead of 0.5ms to cut glink-rpm
-     * voltage/clock scaling chatter and heat spikes while staying responsive. */
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
+    /* Use an 8ms schedutil rate limit (up from 0.5ms default / 4ms) to dampen
+     * glink-rpm voltage/clock scaling chatter and micro-burst spikes. */
+    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
+
+    /* Lightweight CAF-style UFS queue tuning to reduce per-I/O CPU overhead */
+    const char *ufs_devs[] = { "sda", "sdb", "sdc", "sdd" };
+    for (size_t i = 0; i < sizeof(ufs_devs) / sizeof(ufs_devs[0]); i++) {
+        char qpath[128];
+        snprintf(qpath, sizeof(qpath), "/sys/block/%s/queue/iostats", ufs_devs[i]);
+        write_sysfs_str(qpath, "0\n");
+        snprintf(qpath, sizeof(qpath), "/sys/block/%s/queue/add_random", ufs_devs[i]);
+        write_sysfs_str(qpath, "0\n");
+        snprintf(qpath, sizeof(qpath), "/sys/block/%s/queue/read_ahead_kb", ufs_devs[i]);
+        write_sysfs_str(qpath, "128\n");
+    }
 
     /* Enable mainline uclamp latency-sensitive wakeup placement for UI & SystemUI tasks */
     write_sysfs_str("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1\n");
@@ -310,6 +323,7 @@ static void discover_sysfs_nodes(void) {
 static void apply_low_power_limits_locked(bool enabled) {
     if (enabled == g_pwr.low_power_applied) return;
     g_pwr.low_power_applied = enabled;
+    g_pwr.sleep_limits_applied = false;
     g_pwr.active_profile = -1;
 
     if (enabled) {
@@ -326,8 +340,37 @@ static void apply_low_power_limits_locked(bool enabled) {
             write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", g_pwr.p2_max_default);
         if (g_pwr.gpu_max_path[0] && g_pwr.gpu_max_default[0])
             write_sysfs_str(g_pwr.gpu_max_path, g_pwr.gpu_max_default);
-        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
-        kmsg_log("sailfish_power_hal: LOW_POWER disabled (restored full CPU/GPU limits, rate_limit 4ms)\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
+        kmsg_log("sailfish_power_hal: LOW_POWER disabled (restored full CPU/GPU limits, rate_limit 8ms)\n");
+    }
+}
+
+static void apply_sleep_limits_locked(bool sleep) {
+    if (sleep == g_pwr.sleep_limits_applied) return;
+    g_pwr.sleep_limits_applied = sleep;
+
+    if (sleep) {
+        /* Cap background wake spikes while screen is off (safe alternative to
+         * core offlining / s2idle while ath10k_pci blocks suspend). */
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "902400\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", "691200\n");
+        if (g_pwr.gpu_max_path[0])
+            write_sysfs_str(g_pwr.gpu_max_path, "214000000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "10000\n");
+    } else if (g_pwr.low_power_applied) {
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1056000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", "1132800\n");
+        if (g_pwr.gpu_max_path[0])
+            write_sysfs_str(g_pwr.gpu_max_path, "315000000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "10000\n");
+    } else {
+        if (g_pwr.p0_max_default[0])
+            write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", g_pwr.p0_max_default);
+        if (g_pwr.p2_max_default[0])
+            write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", g_pwr.p2_max_default);
+        if (g_pwr.gpu_max_path[0] && g_pwr.gpu_max_default[0])
+            write_sysfs_str(g_pwr.gpu_max_path, g_pwr.gpu_max_default);
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
     }
 }
 
@@ -344,10 +387,10 @@ static void apply_profile_locked(int profile) {
     switch (profile) {
     case PROFILE_LAUNCH:
         p0_min = "1056000\n";
-        p2_min = "1324800\n";
+        p2_min = "1132800\n";
         gpu_min = "315000000\n";
-        uclamp_min = "65\n";
-        fg_uclamp_min = "50\n";
+        uclamp_min = "50\n";
+        fg_uclamp_min = "35\n";
         break;
     case PROFILE_EXPENSIVE:
         p0_min = "422400\n";      /* lower little-cluster floor during sustained passes to save heat */
@@ -372,6 +415,7 @@ static void apply_profile_locked(int profile) {
         break;
     }
 
+    apply_sleep_limits_locked(profile == PROFILE_SLEEP);
     write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", p0_min);
     write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_min_freq", p2_min);
     if (g_pwr.gpu_min_path[0])
@@ -474,7 +518,9 @@ static void handle_set_mode(int32_t mode_type, bool enabled) {
     pthread_mutex_lock(&g_pwr.lock);
     switch (mode_type) {
     case MODE_DOUBLE_TAP_TO_WAKE:
-        g_pwr.dt2w_enabled = enabled;
+        /* This GSI sends MODE_DOUBLE_TAP_TO_WAKE=0 at boot regardless of
+         * settings secure double_tap_to_wake=1; keep DT2W always enabled. */
+        g_pwr.dt2w_enabled = true;
         break;
     case MODE_LOW_POWER:
         g_pwr.low_power = enabled;
@@ -1044,14 +1090,13 @@ static void *dt2w_worker_fn(void *arg) {
         return NULL;
     }
 
-    int status_bar_y = max_y / 19; /* top ~100 px on 1920p (status bar) */
     int max_move = max_x / 14;     /* ~77 px jitter tolerance */
     int max_dist = max_x / 7;      /* ~154 px max distance between 2 taps */
 
     char init_msg[160];
     snprintf(init_msg, sizeof(init_msg),
-             "<6>sailfish_power_hal: DT2W + status-bar DT2S active (touch %dx%d sb_y=%d)\n",
-             max_x, max_y, status_bar_y);
+             "<6>sailfish_power_hal: DT2W active (DT2S disabled, touch %dx%d)\n",
+             max_x, max_y);
     kmsg_log(init_msg);
 
     int slot = 0;
@@ -1127,11 +1172,6 @@ static void *dt2w_worker_fn(void *arg) {
                             if (screen_off && dt2w_on) {
                                 emit_uinput_key(ufd, KEY_POWER);
                                 kmsg_log("<6>sailfish_power_hal: DT2W wake\n");
-                                last_tap_ns = 0;
-                                last_trigger_ns = now;
-                            } else if (!screen_off && cur_y <= status_bar_y && last_y <= status_bar_y) {
-                                emit_uinput_key(ufd, KEY_POWER);
-                                kmsg_log("<6>sailfish_power_hal: DT2S sleep (status bar)\n");
                                 last_tap_ns = 0;
                                 last_trigger_ns = now;
                             } else {
