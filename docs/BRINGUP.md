@@ -150,7 +150,6 @@ This kernel and HAL stack can be used as a starting point for other **Snapdragon
 
 - **`s2idle` deep sleep:** Blocked on retail `sailfish` by `ath10k_pci` (`0000:01:00.0`, WoW timeout `-110` when Wi-Fi is ON and `D3cold→D0` inaccessible when OFF) and `901000.display-controller` `msm_kms_pm_prepare()` returning `-EBUSY`.
 - **`clk_ignore_unused`:** Still required until the specific clock needed during ADSP bring-up is claimed or marked critical.
-- **Camera capture:** Rear IMX378 / front IMX179 V4L2 `qcom-camss` capture is still in progress (`camera_hal` drives the torch LED).
 
 ---
 
