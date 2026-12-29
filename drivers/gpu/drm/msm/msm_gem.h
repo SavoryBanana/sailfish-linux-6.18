@@ -460,6 +460,7 @@ struct msm_gem_submit {
 	bool in_rb : 1;     /* "sudo" mode, copy cmds into RB */
 	bool is_display_client : 1; /* SurfaceFlinger/RenderEngine/BootAnim scanout */
 	bool is_bootanim : 1;       /* BootAnimation client (skip when SF active) */
+	bool has_exec : 1;  /* @exec is initialized. */
 	struct msm_ringbuffer *ring;
 	unsigned int nr_cmds;
 	unsigned int nr_bos;
