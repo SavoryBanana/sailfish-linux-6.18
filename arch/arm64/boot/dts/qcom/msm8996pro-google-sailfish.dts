@@ -510,34 +510,171 @@
 	dynamic-power-coefficient = <300>;
 };
 
+/*
+ * Supply opp-microwatt energy model costs for EAS (CONFIG_ENERGY_MODEL=y).
+ * msm8996pro.dtsi intentionally omits opp-microvolt on CPU OPPs because voltage
+ * scaling is managed by firmware/CPR; without opp-microwatt, dev_pm_opp_of_register_em()
+ * fails silently and EAS stays disabled.
+ * Estimated from P = dpc * V(f)^2 * f (little dpc=150, V=0.70..1.00;
+ * gold dpc=300, V=0.70..1.08).
+ */
 &cluster0_opp {
 	/delete-node/ opp-1996800000;
 	/delete-node/ opp-2188800000;
+
+	opp-307200000 {
+		opp-microwatt = <22600>;
+	};
+	opp-384000000 {
+		opp-microwatt = <29700>;
+	};
+	opp-460800000 {
+		opp-microwatt = <37400>;
+	};
+	opp-537600000 {
+		opp-microwatt = <45800>;
+	};
+	opp-614400000 {
+		opp-microwatt = <54900>;
+	};
+	opp-691200000 {
+		opp-microwatt = <64600>;
+	};
+	opp-768000000 {
+		opp-microwatt = <75100>;
+	};
+	opp-844800000 {
+		opp-microwatt = <86300>;
+	};
+	opp-902400000 {
+		opp-microwatt = <95200>;
+	};
+	opp-979200000 {
+		opp-microwatt = <107800>;
+	};
+	opp-1056000000 {
+		opp-microwatt = <121200>;
+	};
+	opp-1132800000 {
+		opp-microwatt = <135400>;
+	};
+	opp-1209600000 {
+		opp-microwatt = <150400>;
+	};
+	opp-1286400000 {
+		opp-microwatt = <166300>;
+	};
+	opp-1363200000 {
+		opp-microwatt = <183100>;
+	};
+	opp-1440000000 {
+		opp-microwatt = <200800>;
+	};
+	opp-1516800000 {
+		opp-microwatt = <219400>;
+	};
+	opp-1593600000 {
+		opp-microwatt = <239000>;
+	};
 };
 
 &cluster1_opp {
-	/delete-node/ opp-1785600000;
-	/delete-node/ opp-1804800000;
-	/delete-node/ opp-1824000000;
-	/delete-node/ opp-1900800000;
-	/delete-node/ opp-1920000000;
-	/delete-node/ opp-1977600000;
-	/delete-node/ opp-2054400000;
-	/delete-node/ opp-2150400000;
 	/delete-node/ opp-2246400000;
 	/delete-node/ opp-2342400000;
+
+	opp-307200000 {
+		opp-microwatt = <45200>;
+	};
+	opp-384000000 {
+		opp-microwatt = <59000>;
+	};
+	opp-460800000 {
+		opp-microwatt = <74000>;
+	};
+	opp-537600000 {
+		opp-microwatt = <90100>;
+	};
+	opp-614400000 {
+		opp-microwatt = <107400>;
+	};
+	opp-691200000 {
+		opp-microwatt = <125900>;
+	};
+	opp-748800000 {
+		opp-microwatt = <140600>;
+	};
+	opp-825600000 {
+		opp-microwatt = <161300>;
+	};
+	opp-902400000 {
+		opp-microwatt = <183200>;
+	};
+	opp-979200000 {
+		opp-microwatt = <206600>;
+	};
+	opp-1056000000 {
+		opp-microwatt = <231300>;
+	};
+	opp-1132800000 {
+		opp-microwatt = <257300>;
+	};
+	opp-1209600000 {
+		opp-microwatt = <284900>;
+	};
+	opp-1286400000 {
+		opp-microwatt = <313900>;
+	};
+	opp-1363200000 {
+		opp-microwatt = <344400>;
+	};
+	opp-1440000000 {
+		opp-microwatt = <376500>;
+	};
+	opp-1516800000 {
+		opp-microwatt = <410100>;
+	};
+	opp-1593600000 {
+		opp-microwatt = <445400>;
+	};
+	opp-1670400000 {
+		opp-microwatt = <482300>;
+	};
+	opp-1747200000 {
+		opp-microwatt = <520900>;
+	};
+	opp-1824000000 {
+		opp-microwatt = <561200>;
+	};
+	opp-1900800000 {
+		opp-microwatt = <603300>;
+	};
+	opp-1977600000 {
+		opp-microwatt = <647100>;
+	};
+	opp-2054400000 {
+		opp-microwatt = <692800>;
+	};
+	opp-2150400000 {
+		opp-microwatt = <752500>;
+	};
 };
 
 /*
- * Keep Adreno 530 capped at 510 MHz (0.925 V) for responsive 60fps UI with
- * lower thermals than 560/624 MHz, retaining open-loop vdd_gfx voltage scaling
- * via pm_opp_set_regulators().
+ * Scale Adreno 530 up to its factory 624 MHz clock using Sailfish's stock
+ * open-loop vdd_gfx voltage ceiling table via pm_opp_set_regulators().
+ * Sustained heat is managed by emmc-skin-thermal and cpu*-thermal cooling maps.
  */
 &gpu_opp_table {
 	/delete-node/ opp-652800000;
-	/delete-node/ opp-624000000;
-	/delete-node/ opp-560000000;
 
+	opp-624000000 {
+		opp-microvolt = <1025000 1015000 1065000>;
+		opp-peak-kBps = <14432000>;
+	};
+	opp-560000000 {
+		opp-microvolt = <975000 960000 1065000>;
+		opp-peak-kBps = <14432000>;
+	};
 	opp-510000000 {
 		opp-microvolt = <925000 905000 1065000>;
 		opp-peak-kBps = <14432000>;
@@ -1043,7 +1180,7 @@
 				};
 				map3 {
 					trip = <&skin_crit>;
-					cooling-device = <&cpu0 8 12>, <&cpu2 12 16>, <&gpu 1 2>;
+					cooling-device = <&cpu0 8 12>, <&cpu2 12 16>, <&gpu 1 3>;
 				};
 			};
 		};
