@@ -1,11 +1,13 @@
 # Google Pixel (`sailfish`) — Mainline Linux 6.18 & Android 17
 
-[![Kernel](https://img.shields.io/badge/Linux-6.18.66%20ACK-blue?logo=linux)](https://github.com/SavoryBanana/sailfish-linux-6.18)
+[![Kernel](https://img.shields.io/badge/Linux-6.18.70%2B%20ACK-blue?logo=linux)](https://github.com/SavoryBanana/sailfish-linux-6.18)
 [![Android](https://img.shields.io/badge/Android-17%20QPR3-3DDC84?logo=android)](https://github.com/SavoryBanana/sailfish-linux-6.18)
 [![Mesa](https://img.shields.io/badge/Mesa-25.2.8%20Freedreno%20(64%2B32--bit)-orange)](https://github.com/SavoryBanana/sailfish-linux-6.18)
 [![HALs](https://img.shields.io/badge/HALs-18%20Mainline%20AIDL-brightgreen)](https://github.com/SavoryBanana/sailfish-linux-6.18)
 
-Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree, drivers, **18 open-source Android 17 AIDL HALs**, and a clean **Android 17 `vendor.img` builder** for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** — running Android 17 QPR3 with **zero legacy Android 10 HIDL vendor services** and **zero proprietary Qualcomm GPU blobs**.
+Mainline/ACK **Linux 6.18.70+** (`android17-6.18-lts`) board support, device tree, drivers, **18 open-source Android 17 AIDL HALs**, and a clean **Android 17 `vendor.img` builder** for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** — running Android 17 QPR3 with **zero legacy Android 10 HIDL vendor services** and **zero proprietary Qualcomm GPU blobs**.
+
+See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how Linux 6.18 boots on `sailfish` (boot chain, cmdline, initramfs, kernel/DTS patches, custom AIDL HALs, debugging, MSM8996/8996Pro porting notes, and bring-up timeline).
 
 ---
 
