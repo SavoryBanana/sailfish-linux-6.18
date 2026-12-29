@@ -1,6 +1,8 @@
 # Google Pixel (`sailfish`) — Linux 6.18 & Android 17
 
-Mainline/ACK **Linux 6.18.66** (`android17-6.18-lts`) board support, device tree, drivers, and native Android 17 AIDL HALs for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** running an **Android 17 QPR3 Beta 5 AOSP GSI** over untouched stock Android 10 `vendor_a`.
+Mainline/ACK **Linux 6.18.70+** (`android17-6.18-lts`) board support, device tree, drivers, and native Android 17 AIDL HALs for the **Google Pixel 1 (`sailfish`, Snapdragon 821 / MSM8996 Pro)** running an **Android 17 QPR3 Beta 5 AOSP GSI** over untouched stock Android 10 `vendor_a`.
+
+See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how Linux 6.18 boots on `sailfish` (boot chain, cmdline, initramfs, kernel/DTS patches, custom AIDL HALs, debugging, and `marlin` porting notes).
 
 ## Hardware & System Status
 
