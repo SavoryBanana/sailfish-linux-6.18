@@ -350,18 +350,18 @@ static void apply_profile_locked(int profile) {
         fg_uclamp_min = "50\n";
         break;
     case PROFILE_EXPENSIVE:
-        p0_min = "691200\n";
-        p2_min = "940800\n";
-        gpu_min = "214000000\n";
-        uclamp_min = "30\n";
-        fg_uclamp_min = "25\n";
+        p0_min = "422400\n";      /* lower little-cluster floor during sustained passes to save heat */
+        p2_min = "307200\n";      /* keep gold/perf cluster parked at idle unless load demands it */
+        gpu_min = "133000000\n";  /* let Adreno 530 idle down cleanly */
+        uclamp_min = "10\n";      /* cgroup v1/v2 cpu.uclamp.min uses 0-100% scale */
+        fg_uclamp_min = "5\n";
         break;
     case PROFILE_INTERACTION:
-        p0_min = "691200\n";
-        p2_min = "940800\n";
-        gpu_min = "214000000\n";
-        uclamp_min = "35\n";
-        fg_uclamp_min = "25\n";
+        p0_min = "691200\n";      /* snappier touch/fling ramp on little cluster without pinning gold */
+        p2_min = "307200\n";
+        gpu_min = "133000000\n";  /* Freedreno ramps reliably from 133 MHz on devfreq */
+        uclamp_min = "20\n";
+        fg_uclamp_min = "10\n";
         break;
     case PROFILE_IDLE:
         uclamp_min = "0\n";
