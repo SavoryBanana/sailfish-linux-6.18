@@ -3853,7 +3853,7 @@ static bool prepare_android_rootfs(bool for_shell) {
                     "    /system/bin/mkswap /dev/block/zram0 2>/dev/null || true\n"
                     "    /system/bin/swapon -p 32758 /dev/block/zram0 2>/dev/null || true\n"
                     "    echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true\n"
-                    "    echo 60 > /proc/sys/vm/swappiness 2>/dev/null || true\n"
+                    "    echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true\n"
                     "    echo 40 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true\n"
                     "fi\n"
                     "echo y > /sys/kernel/mm/lru_gen/enabled 2>/dev/null || true\n"

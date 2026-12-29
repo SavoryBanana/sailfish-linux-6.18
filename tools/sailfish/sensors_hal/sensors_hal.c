@@ -755,22 +755,44 @@ static bool any_continuous_enabled_locked(void) {
     return false;
 }
 
+static bool is_screen_off(void) {
+    int fd = open("/sys/class/backlight/994000.dsi.0/brightness", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    char buf[16];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    return atoi(buf) == 0;
+}
+
+static bool is_prox_enabled_locked(void) {
+    for (size_t i = 0; i < NUM_SENSORS; i++)
+        if (g_sensors[i].handle == 6 && g_sensors[i].enabled)
+            return true;
+    return false;
+}
+
 static int compute_poll_timeout_ms_locked(void) {
     if (!any_sensor_enabled_locked())
         return 1000;
+    if (is_screen_off())
+        return is_prox_enabled_locked() ? 250 : 1000;
     if (!any_continuous_enabled_locked())
-        return 150; /* on-change ALS/PROX only: low polling overhead */
+        return 300; /* on-change ALS/PROX only: low polling overhead */
 
     int64_t min_p_ns = 200000000LL;
     for (size_t i = 0; i < NUM_SENSORS; i++) {
         if (g_sensors[i].enabled && !(g_sensors[i].flags & 2)) {
-            int64_t p = g_sensors[i].period_ns > 0 ? g_sensors[i].period_ns : 25000000LL;
+            int64_t p = g_sensors[i].period_ns > 0 ? g_sensors[i].period_ns : 50000000LL;
             if (p < min_p_ns)
                 min_p_ns = p;
         }
     }
     int ms = (int)(min_p_ns / 1000000LL);
-    if (ms < 25) ms = 25;
+    if (ms < 50) ms = 50;
     if (ms > 200) ms = 200;
     return ms;
 }

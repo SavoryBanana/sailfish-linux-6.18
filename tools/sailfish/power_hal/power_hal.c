@@ -1081,9 +1081,11 @@ static void *dt2w_worker_fn(void *arg) {
         return NULL;
     }
 
-    int ufd = find_pwrkey_fd();
+    /* Prefer dedicated virtual sailfish_dt2w uinput device for cleaner
+     * isolation instead of injecting events into the hardware pwrkey node. */
+    int ufd = create_uinput_key_dev();
     if (ufd < 0)
-        ufd = create_uinput_key_dev();
+        ufd = find_pwrkey_fd();
     if (ufd < 0) {
         kmsg_log("<4>sailfish_power_hal: DT2W/DT2S key injection init failed\n");
         close(tfd);
