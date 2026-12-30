@@ -634,8 +634,8 @@ static void overlay_adb_build_prop(void) {
                       "[+] Automated: Overlaid /vendor/build.prop (ro.adb.secure=0, ro.debuggable=1)\n");
 }
 
-/* Replace Android's stock init.usb.configfs.rc and silence vendor USB scripts so composite
- * CDC-ACM (/dev/ttyACM0) stays intact while FunctionFS ADB is bound once adbd opens ep0. */
+/* Replace Android's stock init.usb.configfs.rc and silence vendor USB scripts so
+ * FunctionFS ADB/MTP/PTP binds cleanly once adbd/mtp opens ep0. */
 static void overlay_usb_configfs_rc(void) {
     char udc_name[96];
     if (!find_udc(udc_name, sizeof(udc_name)))
@@ -751,7 +751,7 @@ static void overlay_usb_configfs_rc(void) {
         copy_selinux_label_or(dst_rc, label, sizeof(label), "u:object_r:system_file:s0");
         set_selinux_label(tmp_rc, label);
         if (bind_mount_clean(tmp_rc, dst_rc) == 0)
-            usb_write("[+] Automated: Overlaid init.usb.configfs.rc (composite ACM + FunctionFS ADB)\n");
+            usb_write("[+] Automated: Overlaid init.usb.configfs.rc (FunctionFS ADB/MTP/PTP)\n");
     } else {
         const char *fb_rc = "/mnt/system_a/system/etc/init/sailfish_usb_adb.rc";
         write_file_str(fb_rc, usb_rc);
@@ -3687,7 +3687,7 @@ static bool prepare_android_rootfs(bool for_shell) {
         usb_write("[+] Automated: Installed /data/ld.config.sailfish.txt backup\n");
     }
 
-    /* Automated: Write safe composite USB ACM + ADB + MTP/PTP helper script */
+    /* Automated: Write safe FunctionFS ADB + MTP/PTP helper script */
     const char *setup_usb_adb_sh =
         "#!/system/bin/sh\n"
         "ACTION=\"$1\"\n"
@@ -3702,19 +3702,22 @@ static bool prepare_android_rootfs(bool for_shell) {
         "G1=/config/usb_gadget/g1\n"
         "[ -d \"$G1\" ] || G1=/sys/kernel/config/usb_gadget/g1\n"
         "[ -d \"$G1\" ] || exit 0\n"
-        "NEED_ADB=0; NEED_MTP=0; NEED_PTP=0; PID=0xd001; CFG=\"CDC-ACM\"\n"
+        "NEED_ADB=0; NEED_MTP=0; NEED_PTP=0; PID=0x4ee7; CFG=\"ADB\"\n"
         "case \"$ACTION\" in\n"
-        "  adb|bind)   NEED_ADB=1; PID=0x4ee7; CFG=\"ACM-ADB\" ;;\n"
-        "  mtp)        NEED_MTP=1; PID=0x4ee1; CFG=\"MTP-ACM\" ;;\n"
-        "  mtp_adb)    NEED_MTP=1; NEED_ADB=1; PID=0x4ee2; CFG=\"MTP-ADB-ACM\" ;;\n"
-        "  ptp)        NEED_PTP=1; PID=0x4ee5; CFG=\"PTP-ACM\" ;;\n"
-        "  ptp_adb)    NEED_PTP=1; NEED_ADB=1; PID=0x4ee6; CFG=\"PTP-ADB-ACM\" ;;\n"
-        "  none|unbind) PID=0xd001; CFG=\"CDC-ACM\" ;;\n"
+        "  adb|bind)   NEED_ADB=1; PID=0x4ee7; CFG=\"ADB\" ;;\n"
+        "  mtp)        NEED_MTP=1; PID=0x4ee1; CFG=\"MTP\" ;;\n"
+        "  mtp_adb)    NEED_MTP=1; NEED_ADB=1; PID=0x4ee2; CFG=\"MTP-ADB\" ;;\n"
+        "  ptp)        NEED_PTP=1; PID=0x4ee5; CFG=\"PTP\" ;;\n"
+        "  ptp_adb)    NEED_PTP=1; NEED_ADB=1; PID=0x4ee6; CFG=\"PTP-ADB\" ;;\n"
+        "  none|unbind)\n"
+        "    echo \"\" > \"$G1/UDC\" 2>/dev/null || echo \"none\" > \"$G1/UDC\" 2>/dev/null || true\n"
+        "    rm -f \"$G1/configs/c.1/acm.gs0\" \"$G1/configs/c.1/ffs.adb\" \"$G1/configs/c.1/ffs.mtp\" \"$G1/configs/c.1/ffs.ptp\" 2>/dev/null || true\n"
+        "    exit 0 ;;\n"
         "  *)          exit 0 ;;\n"
         "esac\n"
         "wait_ep() {\n"
         "  local d=\"$1\" i=0\n"
-        "  while [ $i -lt 30 ]; do\n"
+        "  while [ $i -lt 50 ]; do\n"
         "    [ -e \"$d/ep1\" ] && return 0\n"
         "    i=$((i+1))\n"
         "    sleep 0.2\n"
@@ -3731,7 +3734,11 @@ static bool prepare_android_rootfs(bool for_shell) {
         "  wait_ep /dev/usb-ffs/adb || NEED_ADB=0\n"
         "fi\n"
         "echo \"\" > \"$G1/UDC\" 2>/dev/null || echo \"none\" > \"$G1/UDC\" 2>/dev/null || true\n"
-        "rm -f \"$G1/configs/c.1/ffs.adb\" \"$G1/configs/c.1/ffs.mtp\" \"$G1/configs/c.1/ffs.ptp\" 2>/dev/null || true\n"
+        "rm -f \"$G1/configs/c.1/acm.gs0\" \"$G1/configs/c.1/ffs.adb\" \"$G1/configs/c.1/ffs.mtp\" \"$G1/configs/c.1/ffs.ptp\" 2>/dev/null || true\n"
+        "if [ \"$NEED_ADB\" = 0 ] && [ \"$NEED_MTP\" = 0 ] && [ \"$NEED_PTP\" = 0 ]; then\n"
+        "  echo \"sailfish_usb: no FunctionFS endpoints ready for $CFG\" > /dev/kmsg 2>/dev/null || true\n"
+        "  exit 1\n"
+        "fi\n"
         "echo 0x18d1 > \"$G1/idVendor\" 2>/dev/null || true\n"
         "echo \"$PID\" > \"$G1/idProduct\" 2>/dev/null || true\n"
         "echo 0x00 > \"$G1/bDeviceClass\" 2>/dev/null || true\n"
@@ -3741,12 +3748,20 @@ static bool prepare_android_rootfs(bool for_shell) {
         "[ \"$NEED_MTP\" = 1 ] && ln -s \"$G1/functions/ffs.mtp\" \"$G1/configs/c.1/ffs.mtp\" 2>/dev/null || true\n"
         "[ \"$NEED_PTP\" = 1 ] && ln -s \"$G1/functions/ffs.ptp\" \"$G1/configs/c.1/ffs.ptp\" 2>/dev/null || true\n"
         "[ \"$NEED_ADB\" = 1 ] && ln -s \"$G1/functions/ffs.adb\" \"$G1/configs/c.1/ffs.adb\" 2>/dev/null || true\n"
-        "[ -e \"$G1/configs/c.1/acm.gs0\" ] || ln -s \"$G1/functions/acm.gs0\" \"$G1/configs/c.1/acm.gs0\" 2>/dev/null || true\n"
-        "if ! echo \"$UDC\" > \"$G1/UDC\" 2>/dev/null; then\n"
-        "  rm -f \"$G1/configs/c.1/ffs.adb\" \"$G1/configs/c.1/ffs.mtp\" \"$G1/configs/c.1/ffs.ptp\" 2>/dev/null || true\n"
-        "  echo 0xd001 > \"$G1/idProduct\" 2>/dev/null || true\n"
-        "  echo \"CDC-ACM\" > \"$G1/configs/c.1/strings/0x409/configuration\" 2>/dev/null || true\n"
-        "  echo \"$UDC\" > \"$G1/UDC\" 2>/dev/null || true\n"
+        "BOUND=0\n"
+        "j=0\n"
+        "while [ $j -lt 5 ]; do\n"
+        "  if echo \"$UDC\" > \"$G1/UDC\" 2>/dev/null; then\n"
+        "    BOUND=1\n"
+        "    break\n"
+        "  fi\n"
+        "  echo \"\" > \"$G1/UDC\" 2>/dev/null || true\n"
+        "  sleep 0.3\n"
+        "  j=$((j+1))\n"
+        "done\n"
+        "if [ \"$BOUND\" = 0 ]; then\n"
+        "  echo \"sailfish_usb: failed to bind $CFG to $UDC after 5 tries\" > /dev/kmsg 2>/dev/null || true\n"
+        "  exit 1\n"
         "fi\n";
     unlink("/mnt/system_a/data/setup_usb_adb.sh");
     write_file_str("/mnt/system_a/data/setup_usb_adb.sh", setup_usb_adb_sh);
