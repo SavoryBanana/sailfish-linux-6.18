@@ -390,25 +390,37 @@ static void handle_qmi_request(int sock, const struct sockaddr_qrtr *src,
 }
 
 static void start_modem_rproc(void) {
+    /* firmware_class.path accepts a single directory (not comma-separated) and
+     * is resolved in PID 1's initramfs mount namespace (initns), where modem_a
+     * is mounted at /mnt/system_a/mnt/vendor/modem_fw. */
+    const char *candidates[] = {
+        "/mnt/system_a/mnt/vendor/modem_fw",
+        "/tools/firmware",
+        NULL
+    };
+    ssize_t w = -1;
+    for (int i = 0; candidates[i]; i++) {
+        int pfd = open("/sys/module/firmware_class/parameters/path", O_WRONLY | O_CLOEXEC);
+        if (pfd >= 0) {
+            (void)write(pfd, candidates[i], strlen(candidates[i]));
+            close(pfd);
+        }
+        int rfd = open("/sys/class/remoteproc/remoteproc0/state", O_WRONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            w = write(rfd, "start\n", 6);
+            close(rfd);
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "<6>sailfish_rmtfs: triggered remoteproc0 start via %s (rc=%zd)\n",
+                     candidates[i], w);
+            klog(msg);
+        }
+        if (w >= 0)
+            break;
+    }
     int pfd = open("/sys/module/firmware_class/parameters/path", O_WRONLY | O_CLOEXEC);
     if (pfd >= 0) {
-        /* firmware_loader reads from PID 1's initramfs mount namespace (initns),
-         * where modem firmware is staged in /tools/firmware and /mnt/system_a/mnt/vendor/modem_fw. */
-        const char *mpath = "/tools/firmware,/mnt/system_a/mnt/vendor/modem_fw,/mnt/vendor/modem_fw";
-        (void)write(pfd, mpath, strlen(mpath));
-        close(pfd);
-    }
-    int rfd = open("/sys/class/remoteproc/remoteproc0/state", O_WRONLY | O_CLOEXEC);
-    if (rfd >= 0) {
-        ssize_t w = write(rfd, "start\n", 6);
-        close(rfd);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "<6>sailfish_rmtfs: triggered remoteproc0 start (rc=%zd)\n", w);
-        klog(msg);
-    }
-    pfd = open("/sys/module/firmware_class/parameters/path", O_WRONLY | O_CLOEXEC);
-    if (pfd >= 0) {
-        const char *defpath = "/tools/firmware,/vendor/firmware";
+        const char *defpath = "/tools/firmware";
         (void)write(pfd, defpath, strlen(defpath));
         close(pfd);
     }
