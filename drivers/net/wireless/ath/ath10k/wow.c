@@ -7,6 +7,7 @@
 
 #include "mac.h"
 
+#include <linux/suspend.h>
 #include <net/mac80211.h>
 #include "hif.h"
 #include "core.h"
@@ -509,6 +510,15 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 		goto exit;
 	}
 
+	/* On s2idle, qcom_pcie_resume_noirq() reinitializes the root complex
+	 * and asserts PERST#, resetting the QCA6174. Return 1 so cfg80211/
+	 * mac80211 cleanly disconnects and stops ath10k before suspend, then
+	 * starts it fresh on resume (no WoW handshake, no stale WMI). */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		ret = 1;
+		goto exit;
+	}
+
 	ret =  ath10k_wow_cleanup(ar);
 	if (ret) {
 		ath10k_warn(ar, "failed to clear wow wakeup events: %d\n",
@@ -575,6 +585,14 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 		goto exit;
 	}
 
+	/* On s2idle, qcom_pcie_resume_noirq() reinitializes the root complex
+	 * and asserts PERST#, resetting the QCA6174. Skip stale WMI WoW resume
+	 * commands and ask mac80211 to cleanly restart the hardware (ret = 1). */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		ret = 1;
+		goto exit;
+	}
+
 	ret = ath10k_hif_resume(ar);
 	if (ret) {
 		ath10k_warn(ar, "failed to resume hif: %d\n", ret);
@@ -599,6 +617,14 @@ exit:
 		case ATH10K_STATE_OFF:
 		case ATH10K_STATE_RESTARTING:
 		case ATH10K_STATE_RESTARTED:
+			if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+				ret = 1;
+				break;
+			}
+			ath10k_warn(ar, "encountered unexpected device state %d on resume, cannot recover\n",
+				    ar->state);
+			ret = -EIO;
+			break;
 		case ATH10K_STATE_UTF:
 		case ATH10K_STATE_WEDGED:
 			ath10k_warn(ar, "encountered unexpected device state %d on resume, cannot recover\n",
