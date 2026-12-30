@@ -278,9 +278,9 @@ static void discover_sysfs_nodes(void) {
         closedir(d);
     }
 
-    /* Use an 8ms schedutil rate limit (up from 0.5ms default / 4ms) to dampen
-     * glink-rpm voltage/clock scaling chatter and micro-burst spikes. */
-    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
+    /* Use a 4ms schedutil rate limit (up from 0.5ms default) for responsive
+     * touch/frame ramps while still damping glink-rpm scaling chatter. */
+    write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
 
     /* Lightweight CAF-style UFS queue tuning to reduce per-I/O CPU overhead */
     const char *ufs_devs[] = { "sda", "sdb", "sdc", "sdd" };
@@ -340,8 +340,8 @@ static void apply_low_power_limits_locked(bool enabled) {
             write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", g_pwr.p2_max_default);
         if (g_pwr.gpu_max_path[0] && g_pwr.gpu_max_default[0])
             write_sysfs_str(g_pwr.gpu_max_path, g_pwr.gpu_max_default);
-        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
-        kmsg_log("sailfish_power_hal: LOW_POWER disabled (restored full CPU/GPU limits, rate_limit 8ms)\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
+        kmsg_log("sailfish_power_hal: LOW_POWER disabled (restored full CPU/GPU limits, rate_limit 4ms)\n");
     }
 }
 
@@ -370,7 +370,7 @@ static void apply_sleep_limits_locked(bool sleep) {
             write_sysfs_str("/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", g_pwr.p2_max_default);
         if (g_pwr.gpu_max_path[0] && g_pwr.gpu_max_default[0])
             write_sysfs_str(g_pwr.gpu_max_path, g_pwr.gpu_max_default);
-        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "8000\n");
+        write_sysfs_str("/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us", "4000\n");
     }
 }
 
@@ -386,25 +386,25 @@ static void apply_profile_locked(int profile) {
 
     switch (profile) {
     case PROFILE_LAUNCH:
-        p0_min = "1056000\n";
-        p2_min = "1132800\n";
+        p0_min = "1132800\n";
+        p2_min = "1363200\n";
         gpu_min = "315000000\n";
-        uclamp_min = "50\n";
-        fg_uclamp_min = "35\n";
+        uclamp_min = "60\n";
+        fg_uclamp_min = "40\n";
         break;
     case PROFILE_EXPENSIVE:
-        p0_min = "422400\n";      /* lower little-cluster floor during sustained passes to save heat */
-        p2_min = "307200\n";      /* keep gold/perf cluster parked at idle unless load demands it */
-        gpu_min = "133000000\n";  /* let Adreno 530 idle down cleanly */
-        uclamp_min = "10\n";      /* cgroup v1/v2 cpu.uclamp.min uses 0-100% scale */
-        fg_uclamp_min = "5\n";
+        p0_min = "537600\n";      /* valid msm8996pro OPP (fixes non-Pro 422400) */
+        p2_min = "691200\n";      /* avoid gold bottoming out during sustained rendering */
+        gpu_min = "315000000\n";  /* steady mid-floor for blurs/gaming */
+        uclamp_min = "20\n";      /* cgroup v1/v2 cpu.uclamp.min uses 0-100% scale */
+        fg_uclamp_min = "10\n";
         break;
     case PROFILE_INTERACTION:
-        p0_min = "691200\n";      /* snappier touch/fling ramp on little cluster without pinning gold */
-        p2_min = "307200\n";
-        gpu_min = "133000000\n";  /* Freedreno ramps reliably from 133 MHz on devfreq */
-        uclamp_min = "20\n";
-        fg_uclamp_min = "10\n";
+        p0_min = "768000\n";      /* snappier first-frame touch/fling ramp on little cluster */
+        p2_min = "307200\n";      /* keep gold parked at idle */
+        gpu_min = "214000000\n";  /* smoother scroll ramp from 214 MHz */
+        uclamp_min = "25\n";
+        fg_uclamp_min = "15\n";
         break;
     case PROFILE_IDLE:
         uclamp_min = "0\n";
