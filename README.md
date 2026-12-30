@@ -9,7 +9,7 @@ See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how L
 | Component | Implementation | Status |
 | :--- | :--- | :--- |
 | **CPU & Scheduler** | Kryo 4-core (1.59 / 2.15 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | **Working** |
-| **Power & Deep Sleep** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, `CONFIG_PM_WAKELOCKS` & `PM_AUTOSLEEP` | **Working** |
+| **Power & Deep Sleep** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, `CONFIG_PM_WAKELOCKS`, `PM_AUTOSLEEP`, working `s2idle` (6/6 clean wakes via Power & RTC, PCIe host reinit + clean `ath10k` non-WoW suspend/resume) | **Working** |
 | **GPU (3D)** | Adreno 530 (133–624 MHz with `vdd_gfx` OPP scaling), signed zap shader, Mesa 25.2.8 Freedreno (UBWC enabled), native Gralloc5/IMapper5 (128-byte YUV stride & 64 KiB `UCHE` guard) | **Working** |
 | **Hardware Video Decode** | Qualcomm Venus v3 (`qcom-venus`, TrustZone PAS + SMMU), native AIDL V3 Codec2 HAL (`codec2_hal`) with zero-copy `V4L2_MEMORY_DMABUF` (1080p60 VP9 & 1080p50 H.264 verified) + 32-bit `ion_compat` for `mediaserver32` | **Working** |
 | **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, hardware TE tearcheck, native AIDL Composer3 with 6-plane Hybrid/NV12 HW overlays & DRM VBLANK VSYNC | **Working** |
@@ -21,13 +21,11 @@ See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how L
 | **NFC** | NXP PN551 (`nxp-nci`), native AIDL `INfc` | **Working** |
 | **Audio & Microphone** | WCD9335 + TFA989x speaker/earpiece/headphone output, built-in `DMIC2`/`DMIC5` mic, native AIDL `IAudio` | **Working** |
 | **Haptics** | PMI8994 SPMI LRA (`qcom-spmi-haptics`), native AIDL `IVibrator` V2 | **Working** |
-| **RGB LED & Flashlight** | PMI8994 LPG RGB (`leds-qcom-lpg`, AIDL `ILights` V2) & dual-channel rear torch (`leds-qcom-pmi8994-flash`, Quick Settings tile via `ICameraProvider`) | **Working** |
+| **Camera & Flash** | Rear IMX378 & front IMX179 (`qcom-camss`, LC898212XD lens) + dual-channel rear torch (`leds-qcom-pmi8994-flash`, Quick Settings tile via `ICameraProvider`) | **Working** |
+| **RGB LED** | PMI8994 LPG RGB (`leds-qcom-lpg`, AIDL `ILights` V2) | **Working** |
 | **Battery & Charging** | PMI8994 SMBCHG + Fuel Gauge (`qcom_smbb`), 1.5A USB charging & monotonic SoC/voltage | **Working** |
 | **Fingerprint (Pixel Imprint)** | FPC1020 (`fpc1020_tee` GPIO/IRQ + `/dev/uinput`), TrustZone `fpctzappfingerprint` over `/dev/qseecom` (`qseecom_compat` + `qseecomd` GPFS/RPMB), native AIDL V3 `IFingerprint` HAL | **Working** |
 | **Storage, Security & Boot** | UFS 2.0 (`624000.ufshc` + `SG`/RPMB `UFS_IOCTL_QUERY`), TrustZone `/dev/qseecom` + `qseecomd` listeners, hardware-backed TrustZone `IGatekeeper`, read-only `/` for ART AOT, zero-repartition GMS `overlayfs`, direct Android boot, `adb reboot` / `bootloader` & 1 MB `ramoops` (`0x83500000`) | **Working** |
-
-### Known Limitations / Remaining
-- **Camera Capture (Rear IMX378 / Front IMX179):** `camera_hal` currently drives the Quick Settings flashlight; full V4L2 `qcom-camss` photo/video capture is not wired yet.
 
 ## Build & Flash
 
