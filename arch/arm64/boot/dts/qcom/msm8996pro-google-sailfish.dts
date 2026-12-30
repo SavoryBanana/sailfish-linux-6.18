@@ -485,7 +485,7 @@
 	status = "okay";
 
 	zap-shader {
-		firmware-name = "qcom/a530_zap_signed.mdt";
+		firmware-name = "a530_zap_signed.mdt";
 	};
 };
 

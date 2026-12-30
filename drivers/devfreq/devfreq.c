@@ -456,7 +456,9 @@ static void devfreq_monitor(struct work_struct *work)
 
 	mutex_lock(&devfreq->lock);
 	err = update_devfreq(devfreq);
-	if (err)
+	if (err == -EBUSY)
+		dev_dbg(&devfreq->dev, "dvfs busy (-EBUSY), will retry\n");
+	else if (err)
 		dev_err(&devfreq->dev, "dvfs failed with (%d) error\n", err);
 
 	if (devfreq->stop_polling)

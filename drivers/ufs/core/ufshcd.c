@@ -1339,7 +1339,7 @@ static int ufshcd_wait_for_pending_cmds(struct ufs_hba *hba,
 	} while (tm_doorbell || tr_pending);
 
 	if (timeout) {
-		dev_err(hba->dev,
+		dev_dbg(hba->dev,
 			"%s: timedout waiting for doorbell to clear (tm=0x%x, tr=0x%x)\n",
 			__func__, tm_doorbell, tr_pending);
 		ret = -EBUSY;
