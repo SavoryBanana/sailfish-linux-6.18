@@ -26,7 +26,7 @@ See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how L
 | Subsystem | Implementation | Status |
 | :--- | :--- | :---: |
 | **CPU & Scheduler** | Kryo 4-core (1.59 / 2.15 GHz), EEVDF + PELT + EAS, `schedutil`, `uclamp`, MGLRU | ✅ |
-| **Power & Gestures** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, **DT2W** (`uinput`), `PM_AUTOSLEEP` | ✅ |
+| **Power & Gestures** | Mainline AIDL `IPower` V7 + ADPF `IPowerHintSession`, **DT2W** (`uinput`), `PM_AUTOSLEEP`, working **`s2idle`** (6/6 clean wakes, PCIe host reinit + clean `ath10k` non-WoW suspend/resume) | ✅ |
 | **GPU (3D)** | Adreno 530 (133–624 MHz, `vdd_gfx` OPP), **Mesa 25.2.8 Freedreno (64+32-bit)**, Gralloc5 / IMapper5, `s2idle` & recovery zap-shader reload | ✅ |
 | **Display & Composer** | MDP5 v1.7 + Samsung EA8064TG 1080×1920@60Hz AMOLED, HW TE tearcheck, AIDL `IComposer3` (6-plane HW overlays, live blurs) | ✅ |
 | **Camera & Autofocus** | Rear IMX378 (12.3 MP) + Front IMX179 (`qcom-camss`), `lc898212xd` VCM CDAF + tap-to-focus, 4× zoom, 1080p H.264 video, rear torch (`ICameraProvider` V3) | ✅ |
@@ -44,7 +44,6 @@ See [docs/BRINGUP.md](docs/BRINGUP.md) for a full technical walkthrough of how L
 | **Storage & USB** | UFS 2.0 (`624000.ufshc`), persistent `/data`, zero-repartition GMS `overlayfs`, ConfigFS USB/ADB (`IUsb`), 1 MiB `ramoops` | ✅ |
 
 ---
-
 ## Build & Flash
 
 ### Prerequisites (Ubuntu / Debian)

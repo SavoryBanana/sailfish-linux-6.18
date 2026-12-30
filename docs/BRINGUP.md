@@ -67,6 +67,7 @@ Key hardware bring-up areas in the kernel tree:
 | **Audio** | `sound/soc/qcom/qdsp6/*`, `sound/soc/codecs/tfa989x*` | TFA9891 speaker amp, `QUATERNARY_MI2S_RX`, Q6ASM/Q6Voice cellular call audio |
 | **Modem / IPA / Storage** | `drivers/net/ipa/ipa_v2.c`, `drivers/dma/qcom/bam_dma.c`, `drivers/ufs/core/ufshcd.c` | Ported IPA v2.5 BAM driver, `UFS_IOCTL_QUERY` for RPMB, TrustZone `/dev/qseecom` compat |
 | **Input & PMIC** | `drivers/input/rmi4/*`, `drivers/power/supply/qcom_smbb.c`, `drivers/leds/*` | Synaptics S3708AR touch, PMI8994 SMBCHG charging, haptics, LPG RGB, dual torch |
+| **PCIe & Wi-Fi `s2idle`** | `drivers/gpu/drm/msm/msm_kms.c`, `drivers/pci/controller/dwc/pcie-qcom.c`, `drivers/net/wireless/ath/ath10k/wow.c` | Restores `drm_mode_config_helper_suspend()`, keeps PCIe ICC/RC up on `s2idle` with full host reinit (`deinit` → `init` → `setup_rc` → `start_link` → `wait_for_link`) when link drops, and returns `1` from `ath10k_wow_op_suspend()` so `cfg80211`/`mac80211` stops and restarts QCA6174 cleanly across `PERST#` |
 | **Defconfig** | `arch/arm64/configs/sailfish_defconfig` | `LLVM=1`, ThinLTO, `CONFIG_ENERGY_MODEL=y`, `CONFIG_UCLAMP_TASK=y`, `CONFIG_ARM64_MTE` disabled (Kryo is ARMv8.0; `CONFIG_ARM64_TAGGED_ADDR_ABI=y` kept) |
 
 ---
@@ -75,7 +76,7 @@ Key hardware bring-up areas in the kernel tree:
 
 Native C HALs compiled with Android NDK r27c (`-Os -mcpu=kryo -flto -Wall -Wextra -Werror`) against `libbinder_ndk.so`:
 
-- **`power_hal` (`IPower` V7 + ADPF):** `schedutil` (`rate_limit_us=8000` awake, `10000` sleep/`LOW_POWER`), `uclamp` profiles keeping gold parked on light UI boosts, `PROFILE_SLEEP` screen-off caps (`902.4`/`691.2 MHz`, GPU `214 MHz`), UFS queue tuning (`add_random=0`, `read_ahead_kb=128`), and isolated virtual `sailfish_dt2w` `/dev/uinput` DT2W (status-bar DT2S disabled).
+- **`power_hal` (`IPower` V7 + ADPF):** `schedutil` (`rate_limit_us=4000` awake, `10000` sleep/`LOW_POWER`), `uclamp` profiles keeping gold parked on light UI boosts (`PROFILE_LAUNCH`, `PROFILE_INTERACTION`, `PROFILE_EXPENSIVE` with valid Pro OPPs), `PROFILE_SLEEP` screen-off caps (`902.4`/`691.2 MHz`, GPU `214 MHz`), UFS queue tuning (`add_random=0`, `read_ahead_kb=128`), and isolated virtual `sailfish_dt2w` `/dev/uinput` DT2W (status-bar DT2S disabled).
 - **`sensors_hal` (`ISensors` V3):** STM32F411 Nanohub over `/dev/spidev0.0` (`757a000.spi`). Backs off to **`1000ms`** when screen is off (`250ms` if Proximity is active) and `50ms`/`300ms` screen-on to prevent 800 Hz SPI IRQ storms.
 - **`composer_hal` & `gralloc_hal`:** DRM/MDP5 Composer3 with dynamic mode resolution (`hdisplay`/`vdisplay`), VBLANK VSYNC, and 32/64-bit `IMapper5` (`mapper.sailfish.so`).
 - **`codec2_hal`, `audio_hal`, `camera_hal`, `fingerprint_hal`, `gatekeeper_hal`, `gnss_hal`, `radio_hal`, `usb_hal`, `health_hal`:** Bridge Android 17 AIDL interfaces directly to mainline Linux devices and stock QSEE/modem services.
@@ -148,8 +149,7 @@ This kernel and HAL stack can be used as a starting point for other **Snapdragon
 
 ## 7. Known Open Items
 
-- **`s2idle` deep sleep:** Blocked on retail `sailfish` by `ath10k_pci` (`0000:01:00.0`, WoW timeout `-110` when Wi-Fi is ON and `D3cold→D0` inaccessible when OFF) and `901000.display-controller` `msm_kms_pm_prepare()` returning `-EBUSY`.
-- **`clk_ignore_unused`:** Still required until the specific clock needed during ADSP bring-up is claimed or marked critical.
+- **`clk_ignore_unused`:** Still required until the specific clock needed during ADSP bring-up (`pwrcl_smux`, `perfcl_smux`, `cbf_pll_postdiv`, `mmagic_mdss_axi_clk`, etc.) is claimed or marked critical.
 
 ---
 
@@ -165,4 +165,4 @@ This kernel and HAL stack can be used as a starting point for other **Snapdragon
 | **Dec 2–3** | Dynamic ELF64 patching for universal Android 17 GSI, MDP5 TE tearcheck, IPA TX stall fix, PN551 NFC, merged **Linux 6.18.66**, GNSS + Q6Voice, Nanohub `ISensors` V3, seamless boot logo | `ecf8b92aa`, `ce55854cf`, `7276d500e`, `51f00d7fa`, `807fb7903`, `d1b382dbb` |
 | **Dec 9–14** | Venus zero-copy Codec2 V3 (decode + H.264 encode), `/dev/qseecom` + UFS RPMB + HW Gatekeeper + FPC1020 fingerprint, IMX378/IMX179 cameras & LC898212XD lens, Mesa A530 hang fixes, DT2W/DT2S, `IHealth`, thermal FCC throttle | `d1ba17981`, `2bafb085c`, `4e785cce6`, `4e2755cad`, `aa2288e77`, `bc0843ada`, `0c5ed0ccb` |
 | **Dec 25–28** | `VA_BITS_39`, ThinLTO, `-mtune=kryo`, `TEO` cpuidle, `BLK_WBT`, `emmc-skin-thermal` + GPU cooling map, Kryo+LTO hot-path HALs, `MODE_LOW_POWER`, USB DCP charging fixes | `a36ff3291`, `645bbaab1`, `183203ec6`, `8a26120d1`, `72f14b840` |
-| **Dec 29–30** | Stock clocks (`2.15 GHz` / `624 MHz`), **real EAS via `opp-microwatt`**, `PROFILE_SLEEP`, DT2W always-on (`uinput`), DT2S disabled, `pd_ignore_unused` dropped, **`CONFIG_ARM64_MTE` disabled**, **ACK-to-ACK merge to Linux 6.18.70+** (`v0.2-stable`), Nanohub 800 Hz SPI drain fix, `swappiness=100` | `a0f0b9687`, `1be9da43d`, `45761aa43`, `1e4efbdd2` |
+| **Dec 29–30** | Stock clocks (`2.15 GHz` / `624 MHz`), **real EAS via `opp-microwatt`**, `PROFILE_SLEEP`, DT2W always-on (`uinput`), DT2S disabled, `pd_ignore_unused` dropped, **`CONFIG_ARM64_MTE` disabled**, **ACK-to-ACK merge to Linux 6.18.70+** (`v0.2-stable`), Nanohub 800 Hz SPI drain fix, `swappiness=100`, balanced `power_hal` (`rate_limit_us=4000`), **working `s2idle` + clean Wi-Fi recovery** | `a0f0b9687`, `1be9da43d`, `45761aa43`, `1e4efbdd2` |
