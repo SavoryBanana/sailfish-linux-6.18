@@ -2080,6 +2080,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
+	/* On MSM8996 sailfish s2idle, tearing down the root complex or dropping
+	 * icc_cpu leaves 0000:01:00.0 inaccessible (D3cold/unknown -> D0). */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return 0;
+
 	/*
 	 * Set minimum bandwidth required to keep data path functional during
 	 * suspend.
@@ -2139,6 +2144,23 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		if (!dw_pcie_link_up(pcie->pci)) {
+			int lret;
+
+			qcom_pcie_host_deinit(&pcie->pci->pp);
+			lret = qcom_pcie_host_init(&pcie->pci->pp);
+			if (!lret) {
+				dw_pcie_setup_rc(&pcie->pci->pp);
+				qcom_pcie_start_link(pcie->pci);
+				lret = dw_pcie_wait_for_link(pcie->pci);
+			}
+			dev_info(dev, "s2idle resume: reinit PCIe host ret=%d link_up=%d\n",
+				 lret, dw_pcie_link_up(pcie->pci));
+		}
+		return 0;
+	}
 
 	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 		ret = icc_enable(pcie->icc_cpu);
